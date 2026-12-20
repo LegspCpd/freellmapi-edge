@@ -23,12 +23,27 @@
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `EDGEONE_TOKEN_SECRET` | 建议 | 仪表盘访问令牌的派生种子。不填则每次构建随机生成一个新令牌 |
+| `EDGEONE_LOGIN_EMAIL` | 可选 | 仪表盘登录账号，默认 `operator@edgeone` |
+| `EDGEONE_LOGIN_PASSWORD` | **建议** | 仪表盘登录密码。不填时退回用访问令牌当密码（见下文），保证新部署不会把自己锁在外面 |
+| `EDGEONE_JWT_SECRET` | 可选 | 登录会话（JWT）的签名密钥。不填则沿用 `EDGEONE_TOKEN_SECRET` / 构建密钥，所以同一次部署内改密码不会踢掉已有会话 |
+| `EDGEONE_TOKEN_SECRET` | 建议 | 访问令牌与 API 侧密钥的派生种子。不填则每次构建随机生成一个新令牌 |
 | `DATABASE_URL` | 可选 | Neon / Postgres 连接串。不填则使用 EdgeOne Blob 存储 |
 
-## 访问令牌
+改完环境变量要**重新部署**才生效（构建时把变量注入函数）。
 
-构建完成后，令牌打印在**构建日志的最末尾**：
+## 登录与两种调用方
+
+### 浏览器：账号密码 → 会话 JWT
+
+打开站点 → 登录框填 `EDGEONE_LOGIN_EMAIL` / `EDGEONE_LOGIN_PASSWORD` 那一对 → 拿到一个签名过的会话（HS256 JWT，7 天有效）。之后所有 `/api/*` 都认这个会话（`Authorization: Bearer <jwt>`、`X-API-Token`、`?token=` 三种带法都行），过期就重新登录。
+
+关键点：**访问令牌不能当请求凭证**。它是登录密码的兜底值（没配 `EDGEONE_LOGIN_PASSWORD` 时）和 JWT 的签名种子，但直接拿它当 Bearer 调 `/api/*` 会得到 401——这样即使构建产物泄漏，也换不到仪表盘。想立刻踢掉所有已发出的会话：`POST /api/token/rotate`（换掉会话签名密钥，不用重新部署）。
+
+### API 客户端：网关自己的 key
+
+`/v1/*`、`/v1beta`、`/mcp` 完全不走浏览器那套，也不认访问令牌。它们认的是原版后端自己的统一密钥 `freellmapi-…`（在仪表盘 Keys 页面可以看到/重新生成），带法是 `Authorization: Bearer <key>` 或 `x-api-key`；缺 key 或 key 不对返回原版后端的 `401 Invalid API key`。
+
+访问令牌（构建日志末尾打印，`EDGEONE_TOKEN_SECRET` 固定它）：
 
 ```
 ================ ACCESS TOKEN ================
@@ -36,17 +51,6 @@
 ==============================================
 source: build secret (random per build, embedded in the bundle)
 ```
-
-登录仪表盘时把它当作密码输入。设置 `EDGEONE_TOKEN_SECRET` 后令牌固定，不再随构建变化。
-
-### 两种调用方，两把门
-
-| 调用方 | 怎么过门 | 说明 |
-| --- | --- | --- |
-| 浏览器（仪表盘 `/api/*`） | 登录框里把访问令牌当密码 | 除 `/api/auth/*` 外所有 `/api/*` 都需要。`Authorization: Bearer`、`X-API-Token`、`?token=` 三种带法都认 |
-| API 客户端（`/v1/*`、`/v1beta`、`/mcp`） | `Authorization: Bearer <同一个令牌>` 或 `x-api-key` | **不经过浏览器那一套**：没有会话、没有登录页。缺 key 或 key 不对时返回原版后端的 401（`Invalid API key`） |
-
-也就是说，API 直连只需要 header 里带 key；只有用浏览器打开仪表盘才需要输入访问密钥。`/v1/models` 之类同样是 key 鉴权，不会匿名开放。
 
 ## 为什么 `cloud-functions/` 必须在仓库根
 

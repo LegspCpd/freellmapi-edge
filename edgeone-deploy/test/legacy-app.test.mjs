@@ -76,9 +76,37 @@ function makeEnv(extra = {}) {
   };
 }
 
-async function call(method, path, { body, token = TOKEN, env = makeEnv(), headers = {} } = {}) {
+// Credentials per surface, same rule as the other suites: a session JWT for
+// the dashboard, the ported app's unified key for the wire surfaces.
+const WIRE_RE = /^\/(v1|v1beta|mcp)(\/|$)/;
+
+async function signIn(env) {
+  const res = await onRequest({
+    request: new Request('https://gw.example.com/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'operator@edgeone', password: TOKEN }),
+    }),
+    env,
+    waitUntil() {},
+    clientIp: '203.0.113.9',
+  });
+  try { return (await res.json()).token || null; } catch { return null; }
+}
+
+async function credentialFor(path, env) {
+  if (WIRE_RE.test(path)) {
+    await legacy.ensureRuntime(env);
+    return legacy._unifiedApiKey(env);
+  }
+  if (path.startsWith('/api/')) return signIn(env);
+  return null;
+}
+
+async function call(method, path, { body, token, env = makeEnv(), headers = {} } = {}) {
+  const credential = token === undefined ? await credentialFor(path, env) : token;
   const h = new Headers(headers);
-  if (token) h.set('authorization', `Bearer ${token}`);
+  if (credential) h.set('authorization', `Bearer ${credential}`);
   if (body !== undefined) h.set('content-type', 'application/json');
   const waits = [];
   const res = await onRequest({
@@ -194,7 +222,7 @@ test('401 contract survives the ported integration: /api -> the dashboard gate, 
       const r = await call('GET', path, { token });
       assert.equal(r.status, 401, `${path} ${token}`);
       assert.equal(r.json.error.type, 'authentication_error', `${path} type`);
-      assert.match(r.json.error.message, /access token/, `${path} is the dashboard gate`);
+      assert.match(r.json.error.message, /session|Sign in/, `${path} is the dashboard gate`);
     }
   }
   // Every wire carries its own dialect of the same rejection: OpenAI-shaped

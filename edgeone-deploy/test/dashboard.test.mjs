@@ -38,9 +38,44 @@ const TOKEN = deriveToken(SECRET);
 // What a build that embeds BUILD_SECRET prints in its log.
 const BUILD_TOKEN = deriveToken(BUILD_SECRET);
 
-async function call(method, path, { token = TOKEN, body, headers = {}, extraEnv = {} } = {}) {
+// Credentials per surface: `/api/*` wants a session JWT minted by
+// /api/auth/login, the wire surfaces want the ported app's own unified key.
+// `token: undefined` (the default) resolves the right one for the path;
+// `token: null` sends nothing at all; a string is sent verbatim.
+const WIRE_RE = /^\/(v1|v1beta|mcp)(\/|$)/;
+
+async function credentialFor(path, env) {
+  if (WIRE_RE.test(path)) {
+    const { _unifiedApiKey } = await import('../../cloud-functions/lib/legacy-app.js');
+    return _unifiedApiKey(env);
+  }
+  if (path.startsWith('/api/')) return (await login(env)).token || null;
+  return null;
+}
+
+/** Sign in the way the dashboard does, with the deployment's account. */
+async function login(env, password = TOKEN) {
+  const waits = [];
+  const res = await onRequest({
+    request: new Request('https://gw.example.com/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'operator@edgeone', password }),
+    }),
+    env,
+    waitUntil: (p) => waits.push(p),
+    clientIp: '203.0.113.9',
+  });
+  const text = await res.text();
+  for (const p of waits) await p;
+  try { return JSON.parse(text); } catch { return {}; }
+}
+
+async function call(method, path, { token, body, headers = {}, extraEnv = {} } = {}) {
+  const env = { EDGEONE_TOKEN_SECRET: SECRET, NO_PROXY: '127.0.0.1,localhost', ...extraEnv };
+  const credential = token === undefined ? await credentialFor(path, env) : token;
   const h = new Headers(headers);
-  if (token) h.set('authorization', `Bearer ${token}`);
+  if (credential) h.set('authorization', `Bearer ${credential}`);
   if (body !== undefined) h.set('content-type', 'application/json');
   const waits = [];
   const ctx = {
@@ -49,7 +84,7 @@ async function call(method, path, { token = TOKEN, body, headers = {}, extraEnv 
       headers: h,
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
-    env: { EDGEONE_TOKEN_SECRET: SECRET, NO_PROXY: '127.0.0.1,localhost', ...extraEnv },
+    env,
     waitUntil: (p) => waits.push(p),
     clientIp: '203.0.113.9',
   };
@@ -82,15 +117,52 @@ test('/api/auth/status reports an authenticated caller for a valid token', async
   assert.equal(r.json.email, 'operator@edgeone');
 });
 
-test('/api/auth/login accepts the access token and returns a session', async () => {
-  const r = await call('POST', '/api/auth/login', { token: null, body: { accessToken: TOKEN } });
+test('login returns a signed session, not the secret', async () => {
+  const r = await call('POST', '/api/auth/login', { token: null, body: { email: 'operator@edgeone', password: TOKEN } });
   assert.equal(r.status, 200);
-  assert.equal(r.json.token, TOKEN);
+  assert.equal(r.json.token.split('.').length, 3, 'JWT: header.payload.signature');
+  assert.notEqual(r.json.token, TOKEN);
+  assert.equal(r.json.email, 'operator@edgeone');
+
+  const keys = await call('GET', '/api/keys', { token: r.json.token });
+  assert.equal(keys.status, 200, 'the session opens the dashboard');
 });
 
-test('/api/auth/login rejects a wrong token', async () => {
-  const r = await call('POST', '/api/auth/login', { token: null, body: { accessToken: 'nope-nope-nope' } });
+test('login rejects a wrong password', async () => {
+  const r = await call('POST', '/api/auth/login', { token: null, body: { email: 'operator@edgeone', password: 'nope-nope-nope' } });
   assert.equal(r.status, 401);
+});
+
+test('the deploy-time access token is a password, never a request credential', async () => {
+  const r = await call('GET', '/api/keys', { token: TOKEN });
+  assert.equal(r.status, 401);
+  assert.equal(r.json.error.type, 'authentication_error');
+  assert.match(r.json.error.message, /not a dashboard session/);
+});
+
+test('the login account comes from the environment', async () => {
+  const extraEnv = { EDGEONE_LOGIN_EMAIL: 'Boss@Example.com', EDGEONE_LOGIN_PASSWORD: 'S3cret#Passw0rd' };
+
+  const stalePassword = await call('POST', '/api/auth/login', {
+    token: null, extraEnv, body: { email: 'boss@example.com', password: TOKEN },
+  });
+  assert.equal(stalePassword.status, 401, 'the deploy token stops working once a password is configured');
+
+  const ok = await call('POST', '/api/auth/login', {
+    token: null, extraEnv, body: { email: 'boss@example.com', password: 'S3cret#Passw0rd' },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.email, 'boss@example.com', 'the configured email comes back lowercased');
+
+  const wrongEmail = await call('POST', '/api/auth/login', {
+    token: null, extraEnv, body: { email: 'other@example.com', password: 'S3cret#Passw0rd' },
+  });
+  assert.equal(wrongEmail.status, 401);
+
+  const wrongPassword = await call('POST', '/api/auth/login', {
+    token: null, extraEnv, body: { email: 'boss@example.com', password: 'S3cret#Passw0rX' },
+  });
+  assert.equal(wrongPassword.status, 401);
 });
 
 // -------------------------------------------- the original's dashboard API
@@ -218,29 +290,21 @@ test('an unknown /api path is a 404 from the original, not a canned payload', as
 
 // ------------------------------------------------------------ token rotation
 
-test('token rotation is refused when the token is pinned by env', async () => {
-  const pinned = 'Pinned#Env#Token42';
-  const r = await call('POST', '/api/token/rotate', { token: pinned, extraEnv: { EDGEONE_ACCESS_TOKEN: pinned } });
-  assert.equal(r.status, 409);
-});
+test('rotating the session key invalidates every issued session', async () => {
+  const env = { EDGEONE_TOKEN_SECRET: SECRET, NO_PROXY: '127.0.0.1,localhost' };
+  const session = (await login(env)).token;
+  assert.ok(session);
 
-test('token rotation issues a new token when nothing is pinned', async () => {
-  // No token env vars: the token comes from the bundle's BUILD_SECRET.
-  const extraEnv = { EDGEONE_TOKEN_SECRET: '' };
-  const bootstrap = await call('GET', '/api/auth/status', { token: BUILD_TOKEN, extraEnv });
-  assert.equal(bootstrap.status, 200);
-  assert.equal(bootstrap.json.authenticated, true, 'build token accepted before rotation');
+  const before = await call('GET', '/api/auth/status', { token: session });
+  assert.equal(before.json.authenticated, true, 'the fresh session works');
 
-  const r = await call('POST', '/api/token/rotate', { token: BUILD_TOKEN, extraEnv });
-  assert.equal(r.status, 200);
-  assert.notEqual(r.json.token, BUILD_TOKEN);
+  const rotated = await call('POST', '/api/token/rotate', { token: session });
+  assert.equal(rotated.status, 200);
+  assert.equal(rotated.json.rotated, true);
 
-  // Rotation wrote its marker, so the rotated token now wins over the build
-  // token even though the bundle still embeds the build secret.
-  await drain();
-  const okNew = await call('GET', '/api/auth/status', { token: r.json.token, extraEnv });
-  assert.equal(okNew.status, 200);
-  assert.equal(okNew.json.authenticated, true, 'rotated token accepted');
-  const oldRejected = await call('GET', '/api/keys', { token: BUILD_TOKEN, extraEnv });
-  assert.equal(oldRejected.status, 401, 'build token rejected after rotation');
+  const after = await call('GET', '/api/auth/status', { token: session });
+  assert.equal(after.json.authenticated, false, 'the old session no longer verifies');
+
+  const again = await call('GET', '/api/keys', { token: session });
+  assert.equal(again.status, 401, 'and it cannot read the dashboard');
 });

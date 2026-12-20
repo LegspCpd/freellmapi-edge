@@ -136,12 +136,15 @@ function hashLocalPassword(password) {
  *     (the dashboard `requireAuth` middleware);
  *   - the user's local password hash = scrypt(token) — what `verifyCredentials`
  *     checks, so revealing/exporting a key works when the operator types the
- *     access token into the dashboard's password dialog (sent as
- *     `x-reauth-password`, server/src/lib/reauth.ts);
- *   - `settings.unified_api_key` = token — what /v1 checks.
+ *     dashboard password into the password dialog (sent as
+ *     `x-reauth-password`, server/src/lib/reauth.ts).
  *
- * Idempotent, and re-run whenever the gateway's resolved token changes (a
- * rotation through POST /api/token/rotate) so all three stay in step.
+ * `settings.unified_api_key` is deliberately NOT touched: /v1 keeps the app's
+ * own `freellmapi-…` key, the one the Keys page shows. The deploy-time access
+ * token therefore opens nothing on the API surface either — it only signs
+ * dashboard sessions and authenticates this port's internal callers.
+ *
+ * Idempotent, and re-run whenever the gateway's resolved token changes.
  */
 function provisionOperator(rt, token) {
   if (!token || provisionedToken === token) return;
@@ -169,12 +172,6 @@ function provisionOperator(rt, token) {
     db.prepare('UPDATE sessions SET expires_at_ms = ? WHERE token_hash = ?').run(expires, tokenHash);
   }
 
-  // /v1 authenticates with the unified key. Equalising it to the access token
-  // means one credential for both surfaces, matching how the port is used.
-  const cur = db.prepare("SELECT value FROM settings WHERE key = 'unified_api_key'").get();
-  if (!cur || cur.value !== token) {
-    db.prepare("UPDATE settings SET value = ? WHERE key = 'unified_api_key'").run(token);
-  }
   provisionedToken = token;
   dirty = true;
 }
@@ -450,5 +447,16 @@ export async function _resetRuntime() {
 }
 
 /** Test hook: force the next request to persist. */
+/** The ported app's own unified API key (`freellmapi-…`) — what /v1 checks.
+ *  Ops/test hook: the dashboard shows it on the Keys page. */
+export async function _unifiedApiKey(env) {
+  const rt = await ensureRuntime(env);
+  try {
+    return rt.original.getUnifiedApiKey() || '';
+  } catch {
+    return '';
+  }
+}
+
 export function _markDirty() { dirty = true; }
 export function _snapshotStats() { return { rev, baseRev, dirty, lostUpdates }; }

@@ -20,20 +20,21 @@
  *
  * Two kinds of caller, two kinds of gate:
  *
- *   /api/*   the browser dashboard. Every route except /api/auth/* requires
- *            the EdgeOne access token (`Authorization: Bearer <token>`,
- *            `X-API-Token: <token>` or `?token=`), which the login form takes
- *            as its password. The token comes from EDGEONE_ACCESS_TOKEN, or is
- *            derived from the build secret the deploy embeds — the build log
- *            prints it.
+ *   /api/*   the browser dashboard. Every route except /api/auth/* requires a
+ *            signed session (JWT) from POST /api/auth/login, which checks the
+ *            account configured on the deployment: EDGEONE_LOGIN_EMAIL /
+ *            EDGEONE_LOGIN_PASSWORD. The deploy-time access token is a signing
+ *            and API secret; presenting it as a request credential gets a 401.
  *
  *   /v1/*, /v1beta, /mcp   API clients. No EdgeOne token: the original
- *            requireAuth/unified-key middleware authenticates the `sk-…` key
- *            the dashboard issues, like any OpenAI-compatible gateway.
+ *            requireAuth/unified-key middleware authenticates the gateway's own
+ *            `freellmapi-…` key (Keys page), like any OpenAI-compatible
+ *            gateway.
  */
 
 import crypto from 'node:crypto';
-import { tokenMatches, randomSecret, deriveToken } from './auth.js';
+import { randomSecret, deriveToken } from './auth.js';
+import { signSession, verifySession, looksLikeSession } from './session.js';
 import { BUILD_SECRET } from './build-secret.js';
 import {
   getConfig, setConfig, recordRequest, listRequests,
@@ -42,6 +43,9 @@ import {
 import * as api from './api.js';
 import { handleOriginal, runtimeStatus, scheduleDueTasks } from './legacy-app.js';
 
+const SESSION_SECRET_KEY = 'auth/session-secret';
+const DEFAULT_LOGIN_EMAIL = 'operator@edgeone';
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const ROTATED_SECRET_KEY = 'auth/token-secret';
 const FALLBACK_SECRET_KEY = 'auth/fallback-secret';
 const SECRET_SOURCE_KEY = 'auth/secret-source';
@@ -143,6 +147,46 @@ async function loadToken(env) {
   return tokenCache;
 }
 
+/** The account the dashboard signs in with. */
+function loginEmail(env) {
+  const raw = env && env.EDGEONE_LOGIN_EMAIL ? String(env.EDGEONE_LOGIN_EMAIL) : DEFAULT_LOGIN_EMAIL;
+  return raw.trim().toLowerCase();
+}
+
+/** The password the dashboard signs in with.
+ *
+ *  EDGEONE_LOGIN_PASSWORD is the intended source. Without it the deploy-time
+ *  access token still works as the password, so a deployment that has just
+ *  been created is never locked out — but that token is only ever accepted as
+ *  a LOGIN password; presenting it as a request credential gets a 401. */
+function loginPassword(env, token) {
+  const fromEnv = env && env.EDGEONE_LOGIN_PASSWORD ? String(env.EDGEONE_LOGIN_PASSWORD) : '';
+  return fromEnv || token || '';
+}
+
+/** HMAC key for dashboard sessions. A rotation stored in Blob wins, so the
+ *  operator can invalidate every existing session without a redeploy. */
+async function sessionKey(env, token) {
+  const rotated = await getConfig(SESSION_SECRET_KEY, env);
+  if (rotated) return String(rotated);
+  const pinned = env && (env.EDGEONE_JWT_SECRET || env.EDGEONE_TOKEN_SECRET);
+  return String(pinned || token || BUILD_SECRET || '');
+}
+
+/** Verify the session a dashboard request carries; returns its claims or null. */
+async function readSession(request, env) {
+  const presented = extractToken(request);
+  if (!presented || !looksLikeSession(presented)) return null;
+  const { token } = await loadToken(env);
+  return verifySession(presented, await sessionKey(env, token));
+}
+
+function sameSecret(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
 /** 401 type for a rejected token, by route family.
  *
  *  /api: 'authentication_error' is the contract the dashboard SPA relies on
@@ -151,16 +195,23 @@ async function loadToken(env) {
  *  /v1: 'auth_error', the gateway's own error type for API clients. */
 const AUTH_ERROR_TYPE = { api: 'authentication_error', v1: 'auth_error' };
 
-async function requireToken(request, env, errorType = AUTH_ERROR_TYPE.v1) {
-  const { token } = await loadToken(env);
+/** Gate one dashboard request: a signed session or nothing.
+ *
+ *  The deploy-time access token is deliberately NOT accepted here. It signs
+ *  sessions and authenticates API clients, but as a bearer it is just another
+ *  string, and leaving it accepted would mean a leaked build bundle hands out
+ *  the dashboard. */
+async function requireSession(request, env) {
+  const claims = await readSession(request, env);
+  if (claims) return null;
   const presented = extractToken(request);
   if (!presented) {
-    return error(401, 'Missing access token. Send "Authorization: Bearer <token>", "X-API-Token: <token>" or ?token=<token>', errorType, corsHeaders(request));
+    return error(401, 'Missing session. Sign in with the account configured for this deployment.', AUTH_ERROR_TYPE.api, corsHeaders(request));
   }
-  if (!tokenMatches(presented, token)) {
-    return error(401, 'Invalid access token', errorType, corsHeaders(request));
+  if (!looksLikeSession(presented)) {
+    return error(401, 'That is not a dashboard session. Sign in with the account configured for this deployment.', AUTH_ERROR_TYPE.api, corsHeaders(request));
   }
-  return null;
+  return error(401, 'Session expired or invalid. Sign in again.', AUTH_ERROR_TYPE.api, corsHeaders(request));
 }
 
 // -------------------------------------------------------------- upstream
@@ -348,23 +399,39 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
 
   // ---- auth: the token gate doubles as the dashboard session -------------
   if (path === '/api/auth/status') {
-    return ok(await api.authStatus(presented, env, resolved));
+    const claims = await readSession(request, env);
+    return ok({
+      needsSetup: false,
+      authenticated: Boolean(claims),
+      email: claims ? claims.sub : null,
+      desktop: false,
+      authSource: 'password',
+      hasLocalPassword: true,
+      reauthenticatedUntilMs: null,
+    });
   }
   if (path === '/api/auth/login' || path === '/api/auth/setup') {
-    // The official login form posts {email, password}. This deployment has
-    // no accounts: the access token IS the session. Accept it as the
-    // password field (any email), as accessToken, or as the presented token.
-    const supplied = body.accessToken || body.token || body.password || presented;
-    if (supplied && tokenMatches(String(supplied), resolved)) {
-      return ok({ token: resolved, email: body.email || 'operator@edgeone' });
+    // The official login form posts {email, password}. The account lives in the
+    // deployment's environment (EDGEONE_LOGIN_EMAIL / EDGEONE_LOGIN_PASSWORD);
+    // a successful sign-in returns a signed, expiring session token.
+    const email = String(body.email || body.username || '').trim().toLowerCase();
+    const password = String(body.password || body.accessToken || '');
+    const expectedEmail = loginEmail(env);
+    const expectedPassword = loginPassword(env, resolved);
+    if (!expectedPassword) {
+      return error(401, 'Sign in with the account configured for this deployment.', 'authentication_error', corsHeaders(request));
     }
-    return error(401, 'Sign in with the access token as the password (see the build log).', 'authentication_error', corsHeaders(request));
+    if (!sameSecret(email || expectedEmail, expectedEmail) || !sameSecret(password, expectedPassword)) {
+      return error(401, 'Wrong email or password.', 'authentication_error', corsHeaders(request));
+    }
+    const session = signSession(expectedEmail, await sessionKey(env, resolved), { ttlSeconds: SESSION_TTL_SECONDS });
+    return ok({ token: session, email: expectedEmail, expiresIn: SESSION_TTL_SECONDS });
   }
   if (path === '/api/auth/logout') return ok({ success: true });
   if (path === '/api/auth/me') {
-    const status = await api.authStatus(presented, env, resolved);
-    if (!status.authenticated) return error(401, 'Authentication required', 'authentication_error', corsHeaders(request));
-    return ok({ email: status.email, authSource: 'password', hasLocalPassword: true, reauthenticatedUntilMs: null });
+    const claims = await readSession(request, env);
+    if (!claims) return error(401, 'Authentication required', 'authentication_error', corsHeaders(request));
+    return ok({ email: claims.sub, authSource: 'password', hasLocalPassword: true, reauthenticatedUntilMs: null });
   }
   if (path.startsWith('/api/auth/')) {
     return error(400, 'This deployment authenticates with an access token; account management is not available.', 'invalid_request', corsHeaders(request));
@@ -482,15 +549,11 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
     return ok(publicUpstream(next));
   }
   if (path === '/api/token/rotate' && method === 'POST') {
-    if (env && (env.EDGEONE_ACCESS_TOKEN || env.EDGEONE_TOKEN_SECRET)) {
-      return error(409, 'Token is pinned by an env var; change it there instead.', 'conflict', corsHeaders(request));
-    }
-    const secret = randomSecret();
-    await setConfig(ROTATED_SECRET_KEY, secret, env);
-    await setConfig(SECRET_SOURCE_KEY, 'rotated', env);
-    tokenCache = null;
+    // Rotates the dashboard session key: every issued JWT stops verifying, so
+    // signing in again requires the account password.
+    await setConfig(SESSION_SECRET_KEY, randomSecret(), env);
     if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(incrementCounter('token_rotations'));
-    return ok({ token: deriveToken(secret), note: 'Old token stops working within 30s on every instance.' });
+    return ok({ rotated: true, note: 'Every existing session is now invalid; sign in again.' });
   }
 
   // ---- endpoints with no serverless equivalent ---------------------------
@@ -629,13 +692,12 @@ export async function handleRequest(context) {
     }
 
     if (path.startsWith('/api/')) {
-      // /api/auth/* is reachable WITHOUT a token: /api/auth/status is how the
-      // dashboard decides what to render, and /api/auth/login is where the
-      // operator pastes the token the first time. /api/token/rotate sits behind
-      // the token gate like every other admin route.
+      // /api/auth/* is reachable WITHOUT a session: /api/auth/status is how the
+      // dashboard decides what to render, and /api/auth/login is the sign-in
+      // itself. Everything else needs the JWT that login issued.
       const isAuth = path.startsWith('/api/auth/');
       if (!isAuth) {
-        const denied = await requireToken(request, env, AUTH_ERROR_TYPE.api);
+        const denied = await requireSession(request, env);
         if (denied) return denied;
       }
       const { token } = await loadToken(env);

@@ -84,10 +84,41 @@ function makeEnv(extra = {}) {
   return { EDGEONE_TOKEN_SECRET: SECRET, NO_PROXY: '127.0.0.1,localhost', ...extra };
 }
 
-function call(method, path, { token = TOKEN, body, headers = {}, extraEnv = {}, search = '' } = {}) {
+// Credentials per surface: `/api/*` takes a session JWT from the login form,
+// the wire surfaces take the ported app's own unified key. `token: undefined`
+// (the default) resolves the right one, `null` sends nothing, a string is sent
+// verbatim.
+const WIRE_RE = /^\/(v1|v1beta|mcp)(\/|$)/;
+
+async function signIn(env) {
+  const res = await onRequest({
+    request: new Request('https://gw.example.com/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'operator@edgeone', password: TOKEN }),
+    }),
+    env,
+    waitUntil() {},
+    clientIp: '203.0.113.9',
+  });
+  try { return (await res.json()).token || null; } catch { return null; }
+}
+
+async function credentialFor(path, env) {
+  if (WIRE_RE.test(path)) {
+    const { _unifiedApiKey, ensureRuntime } = await import('../../cloud-functions/lib/legacy-app.js');
+    await ensureRuntime(env);
+    return _unifiedApiKey(env);
+  }
+  if (path.startsWith('/api/')) return signIn(env);
+  return null;
+}
+
+async function call(method, path, { token, body, headers = {}, extraEnv = {}, search = '' } = {}) {
   const env = makeEnv(extraEnv);
+  const credential = token === undefined ? await credentialFor(path, env) : token;
   const h = new Headers(headers);
-  if (token) h.set('authorization', `Bearer ${token}`);
+  if (credential) h.set('authorization', `Bearer ${credential}`);
   if (body !== undefined) h.set('content-type', 'application/json');
   const waits = [];
   const ctx = {
@@ -190,38 +221,66 @@ test('/api rejects a missing token as authentication_error', async () => {
   assert.equal(r.json.error.type, 'authentication_error');
 });
 
-test('the dashboard accepts Bearer, X-API-Token and ?token=', async () => {
-  const a = await call('GET', '/api/keys', { token: null, headers: { authorization: `Bearer ${TOKEN}` } });
-  const b = await call('GET', '/api/keys', { token: null, headers: { 'x-api-token': TOKEN } });
-  const c = await call('GET', '/api/keys', { token: null, search: `?token=${encodeURIComponent(TOKEN)}` });
+test('the dashboard accepts a session via Bearer, X-API-Token and ?token=', async () => {
+  const env = makeEnv();
+  const session = await signIn(env);
+  assert.ok(session, 'signed in');
+  const a = await call('GET', '/api/keys', { token: null, headers: { authorization: `Bearer ${session}` } });
+  const b = await call('GET', '/api/keys', { token: null, headers: { 'x-api-token': session } });
+  const c = await call('GET', '/api/keys', { token: null, search: `?token=${encodeURIComponent(session)}` });
   for (const r of [a, b, c]) assert.equal(r.status, 200);
+
+  const asSecret = await call('GET', '/api/keys', { token: null, headers: { authorization: `Bearer ${TOKEN}` } });
+  assert.equal(asSecret.status, 401, 'the deploy secret is not a session');
 });
 
-test('the wire surface takes the key as Bearer or x-api-key only', async () => {
-  const a = await call('GET', '/v1/models', { token: null, headers: { authorization: `Bearer ${TOKEN}` } });
-  const b = await call('GET', '/v1/models', { token: null, headers: { 'x-api-key': TOKEN } });
+test('the wire surface takes the unified key as Bearer or x-api-key only', async () => {
+  const env = makeEnv();
+  const { _unifiedApiKey, ensureRuntime } = await import('../../cloud-functions/lib/legacy-app.js');
+  await ensureRuntime(env);
+  const key = await _unifiedApiKey(env);
+  assert.ok(key, 'the ported app has a unified key');
+
+  const a = await call('GET', '/v1/models', { token: null, headers: { authorization: `Bearer ${key}` } });
+  const b = await call('GET', '/v1/models', { token: null, headers: { 'x-api-key': key } });
   for (const r of [a, b]) assert.equal(r.status, 200);
-  const bare = await call('GET', '/v1/models', { token: null, search: `?token=${encodeURIComponent(TOKEN)}` });
+  const bare = await call('GET', '/v1/models', { token: null, search: `?token=${encodeURIComponent(key)}` });
   assert.equal(bare.status, 401, 'a query credential is a dashboard habit, not an API one');
+
+  const asDeployToken = await call('GET', '/v1/models', { token: null, headers: { authorization: `Bearer ${TOKEN}` } });
+  assert.equal(asDeployToken.status, 401, 'and the deploy secret is not an API key');
 });
 
-test('EDGEONE_ACCESS_TOKEN env overrides the derived token', async () => {
+test('EDGEONE_ACCESS_TOKEN pins the login password, not the API surface', async () => {
   const extraEnv = { EDGEONE_ACCESS_TOKEN: 'Pinned#Env#Token42' };
-  const ok = await call('GET', '/v1/models', { token: 'Pinned#Env#Token42', extraEnv });
-  const old = await call('GET', '/v1/models', { token: TOKEN, extraEnv });
-  assert.equal(ok.status, 200);
-  assert.equal(old.status, 401);
+  const ok = await call('POST', '/api/auth/login', {
+    token: null, extraEnv, body: { email: 'operator@edgeone', password: 'Pinned#Env#Token42' },
+  });
+  assert.equal(ok.status, 200, 'the pinned token signs in');
+
+  const stale = await call('POST', '/api/auth/login', {
+    token: null, extraEnv, body: { email: 'operator@edgeone', password: TOKEN },
+  });
+  assert.equal(stale.status, 401, 'the derived token no longer does');
+
+  const models = await call('GET', '/v1/models', { extraEnv });
+  assert.equal(models.status, 200, 'the wire surface still uses the app key');
 });
 
-test('without any env the build token is used and no fallback is written', async () => {
+test('without any env the build token signs in and no fallback is written', async () => {
   const extraEnv = { EDGEONE_TOKEN_SECRET: '' };
   const r = await call('GET', '/', { token: BUILD_TOKEN, extraEnv });
   assert.equal(r.status, 200);
   assert.equal(r.json.token_source, 'build secret (embedded in this bundle)');
   assert.ok(!memStores.get('freellm-config')?.get('auth/fallback-secret'), 'no fallback secret written');
 
-  const ok = await call('GET', '/v1/models', { token: BUILD_TOKEN, extraEnv });
-  assert.equal(ok.status, 200);
+  const login = await call('POST', '/api/auth/login', {
+    token: null, extraEnv, body: { email: 'operator@edgeone', password: BUILD_TOKEN },
+  });
+  assert.equal(login.status, 200, 'the build token is the password when nothing else is set');
+  const keys = await call('GET', '/api/keys', { token: login.json.token, extraEnv });
+  assert.equal(keys.status, 200);
+
   const denied = await call('GET', '/api/keys', { token: null, extraEnv });
   assert.equal(denied.status, 401);
 });
