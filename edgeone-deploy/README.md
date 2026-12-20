@@ -39,6 +39,18 @@
 
 关键点：**访问令牌不能当请求凭证**。它是登录密码的兜底值（没配 `EDGEONE_LOGIN_PASSWORD` 时）和 JWT 的签名种子，但直接拿它当 Bearer 调 `/api/*` 会得到 401——这样即使构建产物泄漏，也换不到仪表盘。想立刻踢掉所有已发出的会话：`POST /api/token/rotate`（换掉会话签名密钥，不用重新部署）。
 
+### 命令行（`cli/`）怎么连这个部署
+
+仓库里的 CLI 用 `--token` / `FREELLMAPI_DASHBOARD_TOKEN` 传的是**会话令牌**，正好对应这里的 JWT；`--api-key` / `FREELLMAPI_API_KEY` 对应 `/v1` 的 `freellmapi-…`。先换一个会话：
+
+```bash
+SESSION=$(curl -s -X POST https://<域名>/api/auth/login   -H 'Content-Type: application/json'   -d '{"email":"<EDGEONE_LOGIN_EMAIL>","password":"<EDGEONE_LOGIN_PASSWORD>"}'   | node -pe 'JSON.parse(require("fs").readFileSync(0)).token')
+
+FREELLMAPI_DASHBOARD_TOKEN="$SESSION" FREELLMAPI_API_KEY=freellmapi-…   node cli/dist/index.js keys list --url https://<域名>
+```
+
+会话 7 天过期，换一次就行。
+
 ### API 客户端：网关自己的 key
 
 `/v1/*`、`/v1beta`、`/mcp` 完全不走浏览器那套，也不认访问令牌。它们认的是原版后端自己的统一密钥 `freellmapi-…`（在仪表盘 Keys 页面可以看到/重新生成），带法是 `Authorization: Bearer <key>` 或 `x-api-key`；缺 key 或 key 不对返回原版后端的 `401 Invalid API key`。
