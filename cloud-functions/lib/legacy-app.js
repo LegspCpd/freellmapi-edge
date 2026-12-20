@@ -172,6 +172,19 @@ function provisionOperator(rt, token) {
     db.prepare('UPDATE sessions SET expires_at_ms = ? WHERE token_hash = ?').run(expires, tokenHash);
   }
 
+  // A database image created by an older build carries the deploy token as the
+  // unified key (provisionOperator used to equalise them). Replace it on sight:
+  // the API surface must answer to the app's own `freellmapi-…` key only.
+  const unified = db.prepare("SELECT value FROM settings WHERE key = 'unified_api_key'").get();
+  if (unified && unified.value === token) {
+    try {
+      rt.original.regenerateUnifiedKey();
+      console.warn('[legacy] replaced the deploy token in settings.unified_api_key with a fresh API key');
+    } catch (err) {
+      console.error(`[legacy] could not replace the unified key: ${err?.message || err}`);
+    }
+  }
+
   provisionedToken = token;
   dirty = true;
 }
