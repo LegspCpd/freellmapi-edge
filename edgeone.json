@@ -1,0 +1,5 @@
+{
+  "buildCommand": "cd cloud-functions && npm ci && cd .. && node edgeone-deploy/build/build.js",
+  "installCommand": "npm ci",
+  "outputDirectory": "edgeone-deploy/.deploy"
+}
