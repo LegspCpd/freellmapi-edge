@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { deriveToken } from '../../cloud-functions/lib/auth.js';
 import { resetStores, memStores, BUILD_SECRET } from './harness.mjs';
 
-const { onRequest } = await import('../../cloud-functions/lib/handler.js');
+const { handleRequest: onRequest } = await import('../../cloud-functions/lib/handler.js');
 const { _resetStores, setConfig } = await import('../../cloud-functions/lib/store.js');
 const { _resetRuntime } = await import('../../cloud-functions/lib/legacy-app.js');
 

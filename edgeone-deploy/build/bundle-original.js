@@ -114,6 +114,12 @@ fs.writeFileSync(entryFile, ENTRY, 'utf8');
     nodePaths: [path.join(REPO, 'node_modules')],
     logLevel: 'warning',
     metafile: true,
+    // Minified on purpose. The platform rejects a function whose code grows
+    // past its own limits, and this one file is most of the bundle: 5.95 MB of
+    // readable output becomes ~3.5 MB minified, which is what actually gets
+    // imported at runtime. Stack traces keep their function names because
+    // keepNames is off only for locals — the entries are all module-level.
+    minify: true,
     // The bundle is ESM but carries CJS dependencies (express, body-parser,
     // debug) that call require('tty') etc. esbuild's fallback throws
     // 'Dynamic require of "x" is not supported' without a real require, so

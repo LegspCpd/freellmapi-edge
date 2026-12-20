@@ -17,7 +17,7 @@ import http from 'node:http';
 import { resetStores } from './harness.mjs';
 import { deriveToken } from '../../cloud-functions/lib/auth.js';
 
-const { onRequest } = await import('../../cloud-functions/lib/handler.js');
+const { handleRequest: onRequest } = await import('../../cloud-functions/lib/handler.js');
 const { _resetStores } = await import('../../cloud-functions/lib/store.js');
 const { setConfig } = await import('../../cloud-functions/lib/store.js');
 const { openDb } = await import('../../cloud-functions/lib/sqlite.js');
@@ -187,22 +187,34 @@ test('liveness probes are public and served by the ported app', async () => {
   assert.ok([200, 503].includes(ready.status));
 });
 
-test('401 contract survives the ported integration: /api -> authentication_error, /v1 -> auth_error', async () => {
+test('401 contract survives the ported integration: /api -> the dashboard gate, /v1 -> the unified-key check', async () => {
   await resetAll();
   for (const path of ['/api/keys', '/api/media', '/api/backups/tables']) {
     for (const token of [null, 'fx1_not-the-real-token1']) {
       const r = await call('GET', path, { token });
       assert.equal(r.status, 401, `${path} ${token}`);
       assert.equal(r.json.error.type, 'authentication_error', `${path} type`);
+      assert.match(r.json.error.message, /access token/, `${path} is the dashboard gate`);
     }
   }
-  for (const [method, path] of [['GET', '/v1/models'], ['POST', '/v1/messages'], ['GET', '/v1beta/models'], ['POST', '/mcp']]) {
+  // Every wire carries its own dialect of the same rejection: OpenAI-shaped
+  // under /v1, Anthropic under /v1/messages, Gemini under /v1beta.
+  const wires = [
+    ['GET', '/v1/models', (e) => e.type === 'authentication_error'],
+    ['POST', '/v1/messages', (e) => e.type === 'authentication_error'],
+    ['GET', '/v1beta/models', (e) => e.status === 'UNAUTHENTICATED' && e.code === 401],
+  ];
+  for (const [method, path, isAuthError] of wires) {
     for (const token of [null, 'fx1_not-the-real-token1']) {
       const r = await call(method, path, { token, body: method === 'POST' ? {} : undefined });
       assert.equal(r.status, 401, `${path} ${token}`);
-      assert.equal(r.json.error.type, 'auth_error', `${path} type`);
+      assert.ok(isAuthError(r.json.error), `${path} carries its wire's auth error`);
+      assert.match(r.json.error.message, /Invalid API key/, `${path} is the app's unified-key check`);
     }
   }
+  const mcp = await call('POST', '/mcp', { token: null, body: {} });
+  assert.equal(mcp.status, 403, 'MCP answers through its own JSON-RPC gate');
+  assert.equal(mcp.json.error.code, -32000);
 });
 
 // ------------------------------------------------- router, keys and snapshot

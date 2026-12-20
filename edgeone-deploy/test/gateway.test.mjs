@@ -19,7 +19,7 @@ import http from 'node:http';
 import { deriveToken, strengthOk, resolveToken } from '../../cloud-functions/lib/auth.js';
 import { resetStores, memStores, BUILD_SECRET } from './harness.mjs';
 
-const { onRequest } = await import('../../cloud-functions/lib/handler.js');
+const { handleRequest: onRequest } = await import('../../cloud-functions/lib/handler.js');
 const { _resetStores, setConfig } = await import('../../cloud-functions/lib/store.js');
 const { _resetRuntime } = await import('../../cloud-functions/lib/legacy-app.js');
 
@@ -175,16 +175,13 @@ test('OPTIONS is answered without auth', async () => {
 
 // ---------------------------------------------------------------- auth gate
 
-test('protected routes reject a missing token', async () => {
-  const r = await call('GET', '/v1/models', { token: null });
-  assert.equal(r.status, 401);
-  assert.equal(r.json.error.type, 'auth_error');
-});
-
-test('protected routes reject a wrong token', async () => {
-  const r = await call('GET', '/v1/models', { token: 'fx1_not-the-real-token1' });
-  assert.equal(r.status, 401);
-  assert.equal(r.json.error.type, 'auth_error');
+test('the wire surface answers with the application 401, not the dashboard gate', async () => {
+  for (const token of [null, 'fx1_not-the-real-token1']) {
+    const r = await call('GET', '/v1/models', { token });
+    assert.equal(r.status, 401, String(token));
+    assert.equal(r.json.error.type, 'authentication_error');
+    assert.equal(r.json.error.message, 'Invalid API key');
+  }
 });
 
 test('/api rejects a missing token as authentication_error', async () => {
@@ -193,11 +190,19 @@ test('/api rejects a missing token as authentication_error', async () => {
   assert.equal(r.json.error.type, 'authentication_error');
 });
 
-test('token is accepted via Bearer, X-API-Token and ?token=', async () => {
-  const a = await call('GET', '/v1/models', { token: null, headers: { authorization: `Bearer ${TOKEN}` } });
-  const b = await call('GET', '/v1/models', { token: null, headers: { 'x-api-token': TOKEN } });
-  const c = await call('GET', '/v1/models', { token: null, search: `?token=${encodeURIComponent(TOKEN)}` });
+test('the dashboard accepts Bearer, X-API-Token and ?token=', async () => {
+  const a = await call('GET', '/api/keys', { token: null, headers: { authorization: `Bearer ${TOKEN}` } });
+  const b = await call('GET', '/api/keys', { token: null, headers: { 'x-api-token': TOKEN } });
+  const c = await call('GET', '/api/keys', { token: null, search: `?token=${encodeURIComponent(TOKEN)}` });
   for (const r of [a, b, c]) assert.equal(r.status, 200);
+});
+
+test('the wire surface takes the key as Bearer or x-api-key only', async () => {
+  const a = await call('GET', '/v1/models', { token: null, headers: { authorization: `Bearer ${TOKEN}` } });
+  const b = await call('GET', '/v1/models', { token: null, headers: { 'x-api-key': TOKEN } });
+  for (const r of [a, b]) assert.equal(r.status, 200);
+  const bare = await call('GET', '/v1/models', { token: null, search: `?token=${encodeURIComponent(TOKEN)}` });
+  assert.equal(bare.status, 401, 'a query credential is a dashboard habit, not an API one');
 });
 
 test('EDGEONE_ACCESS_TOKEN env overrides the derived token', async () => {

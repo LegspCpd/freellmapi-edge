@@ -179,10 +179,39 @@ function provisionOperator(rt, token) {
   dirty = true;
 }
 
+/** Import the ported original, from wherever this runtime put it.
+ *
+ *  The specifiers are built at run time on purpose: the platform's function
+ *  builder inlines every static import into the one function bundle, and a
+ *  bundle that carries the 3.5 MB original-app module fails at invocation with
+ *  a bare 502 (nothing in the log, `/healthz` included). Kept out of the static
+ *  graph, the bundle stays small and the app module is imported on the first
+ *  request that needs it — the same lazy load a cold isolate would do anyway.
+ *
+ *  Order: the EdgeOne function output (the platform copies it there through
+ *  `cloudFunctions.nodejs.includeFiles`, see the repo-root edgeone.json), then
+ *  next to this file (plain Node and the local test harness). */
+const ORIGINAL_APP_SPECS = [
+  `./${'included_files/cloud-functions/lib/original-app.mjs'}`,
+  `./${'original-app.mjs'}`,
+];
+
+async function importOriginalApp() {
+  const failures = [];
+  for (const spec of ORIGINAL_APP_SPECS) {
+    try {
+      return await import(spec);
+    } catch (err) {
+      failures.push(`${spec}: ${err?.message || err}`);
+    }
+  }
+  throw new Error(`the ported original backend could not be loaded — ${failures.join('; ')}`);
+}
+
 /** Load a saved SQLite image, or create the schema from scratch. */
 async function boot(env) {
   const t0 = Date.now();
-  const original = await import('./original-app.mjs');
+  const original = await importOriginalApp();
   const encryptionKey = await resolveEncryptionKey(env);
   applyEnv(env, encryptionKey);
 
@@ -282,12 +311,20 @@ async function flush(env) {
 /**
  * Drive one request through the ported original.
  *
- * @param {Request} request   already token-gated by the caller
+ * @param {Request} request   already handled by the caller's routing
  * @param {object}  env       platform env
  * @param {object}  ctx       platform context (waitUntil, clientIp)
- * @param {string}  token     the access token the gateway accepted
+ * @param {string}  token     the access token this deployment resolves to
+ * @param {object}  [opts]
+ * @param {boolean} [opts.injectCredential] Present `token` to the app as the
+ *   operator session (Authorization + x-dashboard-token). True for /api: the
+ *   gateway already validated the access token there and the app's own
+ *   requireAuth would otherwise 401 a caller that used `?token=` or
+ *   `X-API-Token`. False for the wire surfaces (/v1, /v1beta, /mcp): those are
+ *   API clients, so the app must see the caller's OWN credential and enforce
+ *   its unified-key check instead of inheriting the operator session.
  */
-export async function handleOriginal(request, env, ctx, token) {
+export async function handleOriginal(request, env, ctx, token, { injectCredential = true } = {}) {
   const rt = await ensureRuntime(env);
   if (token) {
     try {
@@ -300,7 +337,7 @@ export async function handleOriginal(request, env, ctx, token) {
     }
   }
 
-  const response = await handleViaExpress(request, rt.app, ctx, token || '');
+  const response = await handleViaExpress(request, rt.app, ctx, injectCredential ? (token || '') : '');
 
   // The DB image is the only durable state; persist it off the response path.
   // Mark the image dirty on anything that can write. SQLite's update hook is

@@ -21,7 +21,6 @@
 
 import http from 'node:http';
 import { Agent } from 'node:http';
-import { Readable } from 'node:stream';
 
 // A dedicated agent that NEVER consults the environment/system proxy.
 // The default globalAgent honours HTTP_PROXY and the Windows system proxy,
@@ -129,6 +128,25 @@ export async function ensureServer(expressApp) {
 }
 
 /**
+ * Read the inbound request body as bytes, whatever shape the platform hands us.
+ *
+ * EdgeOne's `context.request` answers the standard Body methods (`json()`,
+ * `text()`, `arrayBuffer()`) but its `.body` is a platform object, so anything
+ * that expects a web ReadableStream has to go through those methods instead.
+ */
+async function readRequestBodyBytes(webRequest) {
+  if (typeof webRequest.arrayBuffer === 'function' && !webRequest.bodyUsed) {
+    try {
+      return Buffer.from(await webRequest.arrayBuffer());
+    } catch { /* fall through to the raw hints below */ }
+  }
+  const raw = webRequest._rawBodyBuffer;
+  if (raw) return Buffer.from(raw);
+  if (typeof webRequest.body === 'string') return Buffer.from(webRequest.body);
+  return Buffer.alloc(0);
+}
+
+/**
  * Send one web request through the Express app over the loopback socket.
  *
  * Uses node:http.request rather than fetch so the request body is piped
@@ -146,7 +164,7 @@ export async function handleViaExpress(webRequest, expressApp, ctx = {}, credent
   const port = Number(new URL(base).port);
   const headers = forwardMetaHeaders(webRequest, ctx, credential);
   const hasBody = webRequest.method !== 'GET' && webRequest.method !== 'HEAD' && webRequest.method !== 'OPTIONS'
-    && Boolean(webRequest.body);
+    && (Boolean(webRequest.body) || Boolean(webRequest.headers.get('content-length')));
 
   return await new Promise((resolve, reject) => {
     const req = http.request({
@@ -181,9 +199,16 @@ export async function handleViaExpress(webRequest, expressApp, ctx = {}, credent
     req.on('error', reject);
 
     if (hasBody) {
-      const nodeStream = Readable.fromWeb(webRequest.body);
-      nodeStream.on('error', (err) => req.destroy(err));
-      nodeStream.pipe(req);
+      // Buffered, not piped: EdgeOne hands the function a request whose
+      // `.body` is the platform's own object rather than a web ReadableStream,
+      // and `Readable.fromWeb()` rejects it outright ("The readableStream
+      // argument must be an instance of ReadableStream"). `arrayBuffer()` goes
+      // through the same path `request.json()` does, so it works everywhere a
+      // handler can read a body at all. Request bodies here are provider
+      // payloads (kilobytes); the response side stays streamed.
+      readRequestBodyBytes(webRequest).then((bytes) => {
+        req.end(bytes);
+      }, (err) => req.destroy(err));
     } else {
       req.end();
     }

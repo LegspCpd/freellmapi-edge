@@ -18,10 +18,18 @@
  *   GET  /api/*                   dashboard API (the official SPA calls these)
  *   other GET (HTML)              SPA fallback -> fetch /index.html
  *
- * The token gate: every /v1 and /api route (except /api/auth/*) requires the
- * access token via `Authorization: Bearer <token>`, `X-API-Token: <token>`
- * or `?token=`. The token comes from EDGEONE_ACCESS_TOKEN, or is derived
- * from the build secret the deploy embeds 鈥?the build log prints it.
+ * Two kinds of caller, two kinds of gate:
+ *
+ *   /api/*   the browser dashboard. Every route except /api/auth/* requires
+ *            the EdgeOne access token (`Authorization: Bearer <token>`,
+ *            `X-API-Token: <token>` or `?token=`), which the login form takes
+ *            as its password. The token comes from EDGEONE_ACCESS_TOKEN, or is
+ *            derived from the build secret the deploy embeds — the build log
+ *            prints it.
+ *
+ *   /v1/*, /v1beta, /mcp   API clients. No EdgeOne token: the original
+ *            requireAuth/unified-key middleware authenticates the `sk-…` key
+ *            the dashboard issues, like any OpenAI-compatible gateway.
  */
 
 import crypto from 'node:crypto';
@@ -574,7 +582,7 @@ export function isLegacyRoute(path, method) {
   if (path.startsWith('/api/') || path === '/api') return true;
   return /^\/(v1|v1beta|mcp)(\/|$)/.test(path);
 }
-export async function onRequest(context) {
+export async function handleRequest(context) {
   const { request, env = {} } = context;
   configureStorage(env);
   const url = new URL(request.url);
@@ -617,13 +625,17 @@ export async function onRequest(context) {
 
     // Wire surfaces (/v1/*, /v1beta, /mcp): the real router with fallback
     // chains, cooldowns and scoring, and the Anthropic / Responses / Gemini /
-    // MCP wires. Gated here with the /v1 error type so the 401 contract lives
-    // in one place (auth's route-family split, #8).
+    // MCP wires. Deliberately NOT behind the EdgeOne access token: an API
+    // client authenticates with the gateway's own unified key (`sk-…`, the
+    // Authorization header the original's requireAuth reads), exactly as an
+    // OpenAI-compatible client would. The access token only guards the
+    // browser dashboard below.
     if (isLegacyRoute(path, method)) {
-      const denied = await requireToken(request, env, AUTH_ERROR_TYPE.v1);
-      if (denied) return denied;
       const { token } = await loadToken(env);
-      const legacy = await handleOriginal(request, env, context, token);
+      // No credential injection: the app's own unified-key check runs against
+      // whatever the client sent, so an API call is authenticated by its own
+      // key rather than by the operator's dashboard session.
+      const legacy = await handleOriginal(request, env, context, token, { injectCredential: false });
       scheduleDueTasks(env, context);
       return legacy;
     }
@@ -641,6 +653,3 @@ export async function onRequest(context) {
     return error(status, err?.message || 'Internal gateway error', 'internal_error', corsHeaders(request));
   }
 }
-
-// Re-export so a plain `import gateway` also works in local tests.
-export default onRequest;

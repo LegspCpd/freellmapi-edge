@@ -184,12 +184,35 @@ async function build({ withClient = true, withBundle = true } = {}) {
 `, 'utf8');
   }
 
-  // Response headers for the API surface: never cache a proxied answer.
+  // Response headers for the API surface: never cache a proxied answer — plus
+  // the function settings the Node Functions build reads. Same values as the
+  // repo-root edgeone.json so a direct upload of .deploy behaves like the Git
+  // build: includeFiles is what puts original-app.mjs where the function can
+  // import it (see the lazy specifier in cloud-functions/lib/legacy-app.js).
   fs.writeFileSync(path.join(OUT, 'edgeone.json'), `${JSON.stringify({
     headers: [
       { source: '/v1/*', headers: [{ key: 'Cache-Control', value: 'no-store' }] },
       { source: '/api/*', headers: [{ key: 'Cache-Control', value: 'no-store' }] },
     ],
+    cloudFunctions: {
+      nodejs: {
+        includeFiles: ['cloud-functions/lib/original-app.mjs'],
+        maxDuration: 120,
+      },
+    },
+  }, null, 2)}\n`, 'utf8');
+
+  // The function builder installs the runtime dependencies it finds in the
+  // DEPLOY ROOT manifest and splits those packages out of the bundle; a bare
+  // `import '@edgeone/pages-blob'` with no root manifest fails the whole
+  // function build ("Func build failed"). cloud-functions/package.json alone
+  // is not read for that, so the same two packages are declared here.
+  const fnPkg = JSON.parse(fs.readFileSync(path.join(SRC, 'package.json'), 'utf8'));
+  fs.writeFileSync(path.join(OUT, 'package.json'), `${JSON.stringify({
+    name: 'freellmapi-edge-site',
+    private: true,
+    version: fnPkg.version || '1.0.0',
+    dependencies: fnPkg.dependencies || {},
   }, null, 2)}\n`, 'utf8');
 
   const files = collect(OUT);
