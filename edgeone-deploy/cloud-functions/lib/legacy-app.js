@@ -1,0 +1,413 @@
+/**
+ * Boots the ORIGINAL FreeLLMAPI backend inside the EdgeOne Node Function and
+ * answers web Requests with it.
+ *
+ * This is the port proper. The first attempt (cloud-functions/lib/handler.js +
+ * lib/api.js) hand-wrote a small subset of the server and answered the rest
+ * with canned empty payloads. This module instead runs the real
+ * `createApp()` from server/src/app.ts — all 31 routers, 88 services, 76
+ * providers, 75 libs, bundled verbatim by build/bundle-original.js — against:
+ *
+ *   - a synchronous SQLite `Db` on sql.js (lib/sqlite.js), injected through
+ *     the original's own `connectDb({ factory })` hook, so no better-sqlite3
+ *     native addon is needed and Node 18+ is enough;
+ *   - a loopback node:http server (lib/express-bridge.js), so Express's real
+ *     req/res semantics (SSE, `res.on('close')` abort, body limits,
+ *     trust-proxy) apply unchanged;
+ *   - the platform store (lib/store.js) for durability: the SQLite image is
+ *     one document, hydrated on cold start and flushed after a request that
+ *     wrote (detected by SQLite's own update hook, not by guessing from the
+ *     HTTP method).
+ *
+ * Why a whole-DB snapshot rather than row mapping: the original reads and
+ * writes SQLite synchronously from 275 `getDb()` sites. Blob and Neon are
+ * async-only, so those reads cannot be awaited where they happen. One
+ * in-process database, made durable at the request boundary, is the design
+ * that keeps all 293 source files intact. FreeLLMAPI is a single-operator
+ * tool (the original assumes one user), so last-writer-wins on one object is
+ * the right durability model; `dirty`/`rev` below make a lost update visible
+ * instead of silent.
+ *
+ * Authentication: the EdgeOne access token IS the operator credential. At
+ * boot it is provisioned into the original's own tables — a users row plus a
+ * sessions row keyed by its SHA-256 (what `validateSession` looks up) and the
+ * `unified_api_key` setting (what /v1 checks). So a request the gateway
+ * already accepted with `requireToken` also passes the app's real
+ * `requireAuth` / unified-key middleware with the same header, and every
+ * original endpoint works without spoofing anything.
+ */
+
+import crypto from 'node:crypto';
+import { openDb } from './sqlite.js';
+import { handleViaExpress } from './express-bridge.js';
+import { getConfig, setConfig, storageBackend } from './store.js';
+
+const SNAPSHOT_KEY = 'db/snapshot';
+/** Bump when the migration set changes so a stale image is re-created. */
+const SCHEMA_VERSION = 1;
+const OPERATOR_EMAIL = 'operator@edgeone';
+const JOB_STATE_KEY = 'jobs/last-run';
+
+let runtime = null;
+let bootPromise = null;
+let dirty = false;
+let rev = 0;
+let baseRev = 0;      // rev of the image we last persisted
+let lostUpdates = 0;  // detected lost-update count (never silent)
+let provisionedToken = null;
+
+function snapshotKey() { return `${SNAPSHOT_KEY}:v${SCHEMA_VERSION}`; }
+
+/** Env the bundled server reads. Mirrored onto process.env because the
+ *  original reads it directly in ~50 places (loadConfig, crypto, limiters). */
+function applyEnv(env, encryptionKey) {
+  const wanted = [
+    'PROXY_RATE_LIMIT_RPM', 'ADMIN_RATE_LIMIT_RPM', 'REQUEST_BODY_LIMIT_MB',
+    'DASHBOARD_ORIGINS', 'ALLOWED_HOSTS', 'TRUST_PROXY', 'CSP_UPGRADE_INSECURE_REQUESTS',
+    'OIDC_ISSUER', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_REDIRECT_URI',
+    // Outbound proxy controls. The original reads these straight from
+    // process.env (lib/proxy.ts readEnv), and the platform delivers them on
+    // context.env, so they must be mirrored or an operator's proxy config is
+    // silently ignored. Loopback/private upstreams still go direct unless
+    // FREEAPI_PROXY_LOCAL_DESTINATIONS says otherwise (lib/proxy.ts:567).
+    'PROXY_URL', 'PROXY_MODE', 'PROXY_REQUIRED_PLATFORMS', 'NO_PROXY',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+    'FREEAPI_PROXY_LOCAL_DESTINATIONS', 'FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS',
+    'OLLAMA_EMULATION_ENABLED', 'FREEAPI_DB_DIR_HARDENING',
+  ];
+  for (const k of wanted) {
+    const v = env && env[k];
+    if (v !== undefined && v !== null && String(v) !== '') process.env[k] = String(v);
+  }
+  // The ported app never binds a port, never opens a file DB, and never
+  // serves the SPA itself (the platform serves client/dist as statics).
+  process.env.FREEAPI_DB_PATH = ':memory:';
+  process.env.PORT = '0';
+  process.env.HOST = '127.0.0.1';
+  process.env.CLIENT_DIST = '';
+  process.env.ENCRYPTION_KEY = encryptionKey;
+  // 'production' for one reason: initDb() runs the migration chain when
+  // NODE_ENV !== 'development'. Error redaction and the 500-message policy
+  // then match a real deployment, which is what this is.
+  if (!process.env.NODE_ENV || process.env.NODE_ENV === '') process.env.NODE_ENV = 'production';
+}
+
+/** A durable AES key for provider secrets.
+ *
+ *  The original writes its dev key next to the DB file; there is no file
+ *  here, and an ephemeral key would make stored provider secrets
+ *  undecryptable on the next cold start. So the key is generated once and
+ *  kept beside the database image. Losing it loses the secrets, exactly as
+ *  losing .encryption-key does on the original. */
+async function resolveEncryptionKey(env) {
+  const fromEnv = env && env.ENCRYPTION_KEY ? String(env.ENCRYPTION_KEY).trim() : '';
+  if (/^[0-9a-fA-F]{64}$/.test(fromEnv)) return fromEnv;
+  const existing = await getConfig('auth/encryption-key', env);
+  if (typeof existing === 'string' && /^[0-9a-fA-F]{64}$/.test(existing)) return existing;
+  const fresh = crypto.randomBytes(32).toString('hex');
+  await setConfig('auth/encryption-key', fresh, env);
+  return fresh;
+}
+
+/**
+ * Hash a local dashboard password in the original's own storage format:
+ * `scrypt$<saltHex>$<hashHex>` (server/src/lib/password.ts: scrypt, 16-byte
+ * salt, 64-byte key). Used so the dashboard's password re-entry dialog — which
+ * sends the entered password as `x-reauth-password` and is checked by
+ * `verifyCredentials` → `verifyPassword` — accepts the access token.
+ * Only the salted hash is stored; the plaintext token never lands in the DB.
+ */
+function hashLocalPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(password, salt, 64);
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+/**
+ * Provision the EdgeOne access token as the operator's credential inside the
+ * original's own auth tables, and keep the unified /v1 key equal to it.
+ *
+ * Three bindings, all derived from the same token:
+ *   - a `sessions` row keyed by sha256(token) — what `validateSession` reads
+ *     (the dashboard `requireAuth` middleware);
+ *   - the user's local password hash = scrypt(token) — what `verifyCredentials`
+ *     checks, so revealing/exporting a key works when the operator types the
+ *     access token into the dashboard's password dialog (sent as
+ *     `x-reauth-password`, server/src/lib/reauth.ts);
+ *   - `settings.unified_api_key` = token — what /v1 checks.
+ *
+ * Idempotent, and re-run whenever the gateway's resolved token changes (a
+ * rotation through POST /api/token/rotate) so all three stay in step.
+ */
+function provisionOperator(rt, token) {
+  if (!token || provisionedToken === token) return;
+  const db = rt.db;
+  const now = Date.now();
+  const thirtyDays = 30 * 24 * 60 * 60 * 1000;
+  const passwordHash = hashLocalPassword(token);
+
+  const user = db.prepare('SELECT id, password_hash, has_local_password FROM users WHERE email = ?').get(OPERATOR_EMAIL);
+  if (!user) {
+    db.prepare('INSERT INTO users (email, password_hash, has_local_password) VALUES (?, ?, 1)')
+      .run(OPERATOR_EMAIL, passwordHash);
+  } else if (user.password_hash !== passwordHash || Number(user.has_local_password) !== 1) {
+    db.prepare('UPDATE users SET password_hash = ?, has_local_password = 1 WHERE id = ?').run(passwordHash, user.id);
+  }
+  const userId = user ? user.id : Number(db.prepare('SELECT id FROM users WHERE email = ?').get(OPERATOR_EMAIL).id);
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const session = db.prepare('SELECT token_hash, expires_at_ms FROM sessions WHERE token_hash = ?').get(tokenHash);
+  const expires = now + thirtyDays;
+  if (!session) {
+    db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at_ms, auth_source) VALUES (?, ?, ?, ?)')
+      .run(tokenHash, userId, expires, 'password');
+  } else if (Number(session.expires_at_ms) < now + thirtyDays / 2) {
+    db.prepare('UPDATE sessions SET expires_at_ms = ? WHERE token_hash = ?').run(expires, tokenHash);
+  }
+
+  // /v1 authenticates with the unified key. Equalising it to the access token
+  // means one credential for both surfaces, matching how the port is used.
+  const cur = db.prepare("SELECT value FROM settings WHERE key = 'unified_api_key'").get();
+  if (!cur || cur.value !== token) {
+    db.prepare("UPDATE settings SET value = ? WHERE key = 'unified_api_key'").run(token);
+  }
+  provisionedToken = token;
+  dirty = true;
+}
+
+/** Load a saved SQLite image, or create the schema from scratch. */
+async function boot(env) {
+  const t0 = Date.now();
+  const original = await import('./original-app.mjs');
+  const encryptionKey = await resolveEncryptionKey(env);
+  applyEnv(env, encryptionKey);
+
+  // Hydrate first so a fresh isolate does not re-run 64 migrations.
+  let image = null;
+  let savedRev = 0;
+  const snap = await getConfig(snapshotKey(), env);
+  if (snap && typeof snap.b64 === 'string' && snap.b64.length) {
+    image = Buffer.from(snap.b64, 'base64');
+    savedRev = Number(snap.rev) || 0;
+  }
+
+  const db = await openDb(image ? new Uint8Array(image) : undefined);
+  rev = savedRev;
+  baseRev = savedRev;
+
+  // Every SQLite write flips `dirty`. SQLite tells us, instead of this module
+  // guessing from the HTTP method (a GET can write: session pruning, cooldown
+  // cleanup, cache load).
+  try {
+    db.raw.updateHook(() => { dirty = true; });
+  } catch { /* older sql.js build: fall back to method-based dirty marking */ }
+
+  // The original caches its handle in a module-local `db`; connectDb sets it.
+  // ':memory:' skips WAL, the file pragmas and the permission hardening.
+  original.connectDb(':memory:', { factory: () => db, ensureDir: false });
+
+  const isFresh = !db.prepare(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name='migrations'",
+  ).get();
+  if (isFresh) {
+    // initDb() is the original's own boot path: migrations, the fresh-install
+    // marker, model pricing, the encryption key and the key-mismatch probe.
+    original.initDb(':memory:', { factory: () => db, ensureDir: false });
+    dirty = false; // initDb's writes are the schema we just created
+  } else {
+    if (!original.isEncryptionKeyInitialized()) original.initEncryptionKey(db);
+  }
+
+  const cfg = { ...original.loadConfig(), serveStaticAssets: false, clientDist: null, dbPath: ':memory:' };
+  const app = original.createApp(cfg);
+
+  // Boot-time state restoration from index.ts, in the same order.
+  try { original.restoreProxySettings(); } catch (e) { console.warn(`[legacy] restoreProxySettings: ${e?.message}`); }
+  try { original.loadCacheFromDb(); } catch (e) { console.warn(`[legacy] loadCacheFromDb: ${e?.message}`); }
+  try { original.applyDeclarativeConfigFromEnv(); } catch (e) { console.warn(`[legacy] declarative config: ${e?.message}`); }
+  try { original.cleanupExpiredCooldowns(); } catch { /* idle cleanup */ }
+
+  return {
+    app, db, cfg, original,
+    bootedAt: new Date().toISOString(),
+    coldStartMs: Date.now() - t0,
+    fresh: isFresh,
+    restoredBytes: image ? image.length : 0,
+  };
+}
+
+/** Boot once per isolate; concurrent callers share the promise. */
+export function ensureRuntime(env) {
+  if (runtime) return Promise.resolve(runtime);
+  if (!bootPromise) {
+    bootPromise = boot(env)
+      .then((rt) => { runtime = rt; return rt; })
+      .catch((err) => { bootPromise = null; throw err; });
+  }
+  return bootPromise;
+}
+
+/** Persist the image. `rev` is written with it so a concurrent writer in
+ *  another isolate is detected rather than silently overwritten. */
+async function flush(env) {
+  if (!runtime || !dirty) return false;
+  const bytes = runtime.db.export();
+  const next = baseRev + 1;
+  try {
+    const current = await getConfig(snapshotKey(), env);
+    if (current && Number(current.rev) > baseRev) {
+      // Another isolate persisted since we hydrated. Overwriting now would
+      // drop its writes, so count it and still write (single-operator tool:
+      // this isolate holds the newer state for the request being served).
+      lostUpdates += 1;
+      console.warn(`[legacy] snapshot rev advanced ${baseRev} -> ${current.rev}; overwriting (lost-update count ${lostUpdates})`);
+    }
+  } catch { /* unreadable store: write anyway */ }
+  await setConfig(snapshotKey(), {
+    b64: Buffer.from(bytes).toString('base64'),
+    rev: next,
+    bytes: bytes.length,
+    at: new Date().toISOString(),
+  }, env);
+  baseRev = next;
+  rev = next;
+  dirty = false;
+  return true;
+}
+
+/**
+ * Drive one request through the ported original.
+ *
+ * @param {Request} request   already token-gated by the caller
+ * @param {object}  env       platform env
+ * @param {object}  ctx       platform context (waitUntil, clientIp)
+ * @param {string}  token     the access token the gateway accepted
+ */
+export async function handleOriginal(request, env, ctx, token) {
+  const rt = await ensureRuntime(env);
+  if (token) {
+    try {
+      provisionOperator(rt, token);
+    } catch (err) {
+      // A provisioning failure must not take the whole runtime down: the app's
+      // own middleware will still reject an unknown session, so the caller gets
+      // a normal 401 rather than a 500, and the reason is logged.
+      console.error(`[legacy] failed to provision the operator session: ${err?.message || err}`);
+    }
+  }
+
+  const response = await handleViaExpress(request, rt.app, ctx, token || '');
+
+  // The DB image is the only durable state; persist it off the response path.
+  // Mark the image dirty on anything that can write. SQLite's update hook is
+  // the primary signal; this covers an older sql.js build without it, and the
+  // /v1 + /api surfaces that log analytics rows even on a GET.
+  if (dirty || request.method !== 'GET' && request.method !== 'HEAD') {
+    dirty = true;
+  }
+  if (dirty) {
+    const p = Promise.resolve()
+      .then(() => flush(env))
+      .catch((err) => console.error(`[legacy] failed to persist the database image: ${err?.message || err}`));
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+  }
+  return response;
+}
+
+/**
+ * The original's `start*()` helpers are setInterval loops that need a
+ * long-lived host. In a serverless isolate they run on demand instead: each
+ * job records when it last ran, and runs when its interval has elapsed.
+ * Called from ctx.waitUntil after a request.
+ */
+const JOBS = [
+  { name: 'health', everyMs: 5 * 60_000, run: (rt) => rt.original.checkAllKeys({}) },
+  { name: 'cooldown-probe', everyMs: 60_000, run: (rt) => rt.original.runCooldownProbePass() },
+  { name: 'model-probe', everyMs: 5 * 60_000, run: (rt) => rt.original.runModelProbePass() },
+  { name: 'custom-model-sync', everyMs: 30 * 60_000, run: (rt) => rt.original.runCustomModelSync(rt.db) },
+  { name: 'builtin-discovery', everyMs: 30 * 60_000, run: (rt) => rt.original.runBuiltinModelDiscovery() },
+  { name: 'catalog-sync', everyMs: 6 * 60 * 60_000, run: (rt) => rt.original.syncCatalog(false) },
+  { name: 'retention', everyMs: 60 * 60_000, run: (rt) => {
+      const nowMs = Date.now();
+      rt.original.pruneRequestAnalytics({ db: rt.db, force: true });
+      rt.original.pruneServerLogs(rt.db, nowMs);
+    } },
+];
+
+export async function runDueTasks(env, ctx) {
+  const rt = await ensureRuntime(env);
+  const last = (await getConfig(JOB_STATE_KEY, env)) || {};
+  const due = JOBS.filter((j) => Date.now() - Number(last[j.name] || 0) >= j.everyMs);
+  if (!due.length) return { ran: [], skipped: JOBS.length };
+
+  const ran = [];
+  for (const job of due) {
+    try {
+      await job.run(rt);
+      ran.push(job.name);
+    } catch (err) {
+      ran.push(`${job.name}:error`);
+      console.error(`[legacy] job ${job.name} failed: ${err?.message || err}`);
+    }
+  }
+  const next = { ...last };
+  for (const j of due) next[j.name] = Date.now();
+  await setConfig(JOB_STATE_KEY, next, env);
+  if (dirty) {
+    const p = flush(env).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+  }
+  return { ran };
+}
+
+/**
+ * Schedule the ported backend's periodic maintenance after a response.
+ *
+ * The original starts these as setInterval loops in index.ts, which needs a
+ * long-lived host. A serverless isolate has none, so the gateway calls this
+ * from ctx.waitUntil and the same jobs run when they are due. Cheap when
+ * nothing is due: one store read.
+ *
+ * Errors are swallowed here on purpose — maintenance must never turn a
+ * served response into a failure.
+ */
+export function scheduleDueTasks(env, ctx) {
+  const p = runDueTasks(env, ctx).catch((err) => {
+    console.error(`[legacy] maintenance pass failed: ${err?.message || err}`);
+  });
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+  return p;
+}
+
+export function runtimeStatus() {
+  if (!runtime) return { state: 'not-started' };
+  return {
+    state: 'ready',
+    backend: storageBackend(),
+    fresh_boot: runtime.fresh,
+    restored_bytes: runtime.restoredBytes,
+    booted_at: runtime.bootedAt,
+    cold_start_ms: runtime.coldStartMs,
+    snapshot_rev: baseRev,
+    pending_writes: dirty,
+    lost_updates: lostUpdates,
+    schema_version: SCHEMA_VERSION,
+  };
+}
+
+/** Test hook: forget the isolate state (the loopback server included). */
+export async function _resetRuntime() {
+  const { _closeServer } = await import('./express-bridge.js');
+  await _closeServer();
+  runtime = null;
+  bootPromise = null;
+  dirty = false;
+  rev = 0;
+  baseRev = 0;
+  lostUpdates = 0;
+  provisionedToken = null;
+}
+
+/** Test hook: force the next request to persist. */
+export function _markDirty() { dirty = true; }
+export function _snapshotStats() { return { rev, baseRev, dirty, lostUpdates }; }

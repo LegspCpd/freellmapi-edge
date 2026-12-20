@@ -1,0 +1,11 @@
+{
+  "name": "freellmapi-edge-functions",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@edgeone/pages-blob": "0.0.21",
+    "@neondatabase/serverless": "^1.2.2",
+    "sql.js": "^1.13.0"
+  }
+}

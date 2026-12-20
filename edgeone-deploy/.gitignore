@@ -1,0 +1,14 @@
+.deploy/
+node_modules/
+# Local deploy scratch: uploads, zips, MCP args and logs (may hold tokens or pre-signed URLs)
+tmp/
+_ziptest/
+*.zip
+*.log
+artifact.zip
+filelist.json
+files-list.json
+prepare-args.json
+_uploadid.txt
+# Temporary diagnostic route, not part of the release
+/cloud-functions/probe-dbg.js
