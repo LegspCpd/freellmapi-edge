@@ -5,7 +5,8 @@
   "cloudFunctions": {
     "nodejs": {
       "includeFiles": [
-        "cloud-functions/lib/original-app.mjs"
+        "cloud-functions/lib/original-app.mjs",
+        "cloud-functions/lib/dashboard-index.html"
       ],
       "maxDuration": 120
     }

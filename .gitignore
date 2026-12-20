@@ -33,3 +33,11 @@ monetization/
 # of the release.
 /cloud-functions/probe-dbg.js
 
+
+# Copy of client/dist/index.html the build drops next to the functions so
+# cloudFunctions.nodejs.includeFiles can ship it with the function (the
+# catch-all answers deep dashboard routes with it). Generated, never committed.
+/cloud-functions/lib/dashboard-index.html
+
+# EdgeOne CLI build scratch (routes.json, function bundles) written into cwd.
+/.edgeone/

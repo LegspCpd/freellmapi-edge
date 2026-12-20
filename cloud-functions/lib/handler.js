@@ -519,12 +519,39 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
   return error(404, `No route for ${method} ${path}`, 'not_found', corsHeaders(request));
 }
 
-/** SPA fallback: the catch-all function shadows the platform's static
- *  fallback, so deep dashboard routes (/models, /keys, 鈥? would 404 without
- *  this. Fetch the site's own index.html and return it for HTML navigations. */
+/** Where the dashboard's index.html can be read from, in order.
+ *
+ *  The catch-all function shadows the platform's static fallback, so deep
+ *  dashboard routes (/models, /keys, …) reach it as HTML navigations. Fetching
+ *  the site's own /index.html does NOT work: inside the function the request
+ *  URL is the platform's internal origin, not the public host. The page is
+ *  therefore shipped with the function (cloudFunctions.nodejs.includeFiles)
+ *  and read from disk; the fetch stays as a last resort. */
+const SPA_INDEX_PATHS = [
+  'included_files/cloud-functions/lib/dashboard-index.html',
+  '../../client/dist/index.html',
+];
+
 async function spaFallback(request) {
-  const url = new URL(request.url);
   try {
+    const [{ readFileSync }, { join }] = await Promise.all([
+      import('node:fs'),
+      import('node:path'),
+    ]);
+    for (const rel of SPA_INDEX_PATHS) {
+      try {
+        const html = readFileSync(join(process.cwd(), rel), 'utf8');
+        if (html) {
+          return new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+          });
+        }
+      } catch { /* try the next location */ }
+    }
+  } catch { /* fall through to the fetch */ }
+  try {
+    const url = new URL(request.url);
     const res = await fetch(`${url.origin}/index.html`, { signal: AbortSignal.timeout(8000) });
     if (res.ok) {
       return new Response(res.body, {

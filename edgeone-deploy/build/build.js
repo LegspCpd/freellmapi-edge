@@ -177,6 +177,12 @@ async function build({ withClient = true, withBundle = true } = {}) {
     }
     copyDir(CLIENT_DIST, OUT);
     console.log('[build] dashboard bundle copied from client/dist');
+    // A copy beside the functions as well: the catch-all function answers deep
+    // dashboard routes (/models, /keys) with this file, and it can only read
+    // what cloudFunctions.nodejs.includeFiles shipped into the function output.
+    // (It cannot be included straight from .deploy — the platform's glob skips
+    // dot-directories.)
+    fs.copyFileSync(path.join(CLIENT_DIST, 'index.html'), path.join(SRC, 'lib', 'dashboard-index.html'));
   } else {
     fs.writeFileSync(path.join(OUT, 'index.html'), `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>freellmapi-edge</title></head>
@@ -196,7 +202,10 @@ async function build({ withClient = true, withBundle = true } = {}) {
     ],
     cloudFunctions: {
       nodejs: {
-        includeFiles: ['cloud-functions/lib/original-app.mjs'],
+        includeFiles: [
+          'cloud-functions/lib/original-app.mjs',
+          'cloud-functions/lib/dashboard-index.html',
+        ],
         maxDuration: 120,
       },
     },
