@@ -108,3 +108,23 @@ export function tokenMatches(presented, expected) {
     Buffer.from(sha256Hex(expected), 'hex'),
   );
 }
+
+/** The account the dashboard signs in with (EDGEONE_LOGIN_EMAIL, else a fixed
+ *  operator address). */
+export function loginEmail(env) {
+  const raw = env && env.EDGEONE_LOGIN_EMAIL ? String(env.EDGEONE_LOGIN_EMAIL) : 'operator@edgeone';
+  return raw.trim().toLowerCase();
+}
+
+/** The password the dashboard signs in with.
+ *
+ *  EDGEONE_LOGIN_PASSWORD is the intended source; without it the deploy-time
+ *  access token doubles as the password so a fresh deployment is never locked
+ *  out. The same string is what the ported app stores as the operator's local
+ *  password, so the dashboard's "type your password again" dialogs (reveal a
+ *  key, export keys) accept what the operator actually knows.
+ */
+export function loginPassword(env, token) {
+  const fromEnv = env && env.EDGEONE_LOGIN_PASSWORD ? String(env.EDGEONE_LOGIN_PASSWORD) : '';
+  return fromEnv || token || '';
+}

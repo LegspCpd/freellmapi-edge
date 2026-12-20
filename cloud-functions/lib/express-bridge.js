@@ -29,6 +29,9 @@ import { Agent } from 'node:http';
 // directly.
 const directAgent = new Agent({ keepAlive: false, maxSockets: 64 });
 
+/** Statuses a web Response may not carry a body for. */
+const NULL_BODY_STATUS = new Set([204, 205, 304]);
+
 let server = null;
 let serverReady = null;
 let base = '';
@@ -175,25 +178,39 @@ export async function handleViaExpress(webRequest, expressApp, ctx = {}, credent
       headers,
       agent: directAgent, // never the system/env proxy for a loopback hop
     }, (res) => {
-      const out = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) {
-        if (HOP_BY_HOP.has(k) || k === 'date') continue;
-        if (Array.isArray(v)) v.forEach((x) => out.append(k, x));
-        else out.set(k, v);
+      // Everything here has to settle `resolve`/`reject`: a throw inside this
+      // callback used to leave the promise pending forever, and the platform
+      // answered the hung request with a 504 after its own timeout.
+      try {
+        const out = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (HOP_BY_HOP.has(k) || k === 'date') continue;
+          if (Array.isArray(v)) v.forEach((x) => out.append(k, x));
+          else out.set(k, v);
+        }
+        const init = { status: res.statusCode, statusText: res.statusMessage, headers: out };
+        // 204/205/304 must not carry a body at all, and `new Response(stream,
+        // { status: 204 })` throws instead of ignoring it — every Express route
+        // that ends with `res.status(204).end()` (revoking a URL token, for
+        // one) depended on this.
+        if (NULL_BODY_STATUS.has(res.statusCode)) {
+          res.resume();
+          resolve(new Response(null, init));
+          return;
+        }
+        const stream = new ReadableStream({
+          start(controller) {
+            res.on('data', (chunk) => controller.enqueue(new Uint8Array(chunk)));
+            res.on('end', () => controller.close());
+            res.on('error', (err) => controller.error(err));
+          },
+          cancel() { req.destroy(); res.destroy(); },
+        });
+        resolve(new Response(stream, init));
+      } catch (err) {
+        req.destroy();
+        reject(err);
       }
-      const stream = new ReadableStream({
-        start(controller) {
-          res.on('data', (chunk) => controller.enqueue(new Uint8Array(chunk)));
-          res.on('end', () => controller.close());
-          res.on('error', (err) => controller.error(err));
-        },
-        cancel() { req.destroy(); res.destroy(); },
-      });
-      resolve(new Response(stream, {
-        status: res.statusCode,
-        statusText: res.statusMessage,
-        headers: out,
-      }));
     });
 
     req.on('error', reject);

@@ -38,9 +38,12 @@
  */
 
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import { openDb } from './sqlite.js';
 import { handleViaExpress } from './express-bridge.js';
 import { getConfig, setConfig, storageBackend } from './store.js';
+import { loginPassword } from './auth.js';
 
 const SNAPSHOT_KEY = 'db/snapshot';
 /** Bump when the migration set changes so a stale image is re-created. */
@@ -85,7 +88,15 @@ function applyEnv(env, encryptionKey) {
   process.env.FREEAPI_VERSION = '0.4.1-edgeone';
   // The ported app never binds a port, never opens a file DB, and never
   // serves the SPA itself (the platform serves client/dist as statics).
-  process.env.FREEAPI_DB_PATH = ':memory:';
+  //
+  // The path still matters: the original derives every file location from it
+  // (the backups directory is `<dirname(dbPath)>/backups`), and '/var/user'
+  // beside the function is read-only, so leaving ':memory:' there made
+  // POST /api/backups fail with ENOENT mkdir. Point it at the isolate's temp
+  // directory: the database stays in memory regardless (boot() passes
+  // ':memory:' straight to connectDb), and the only files written are the
+  // backups, which are isolate-local and therefore ephemeral.
+  process.env.FREEAPI_DB_PATH = path.join(os.tmpdir(), 'freellmapi-edge', 'freellmapi.db');
   process.env.PORT = '0';
   process.env.HOST = '127.0.0.1';
   process.env.CLIENT_DIST = '';
@@ -146,12 +157,14 @@ function hashLocalPassword(password) {
  *
  * Idempotent, and re-run whenever the gateway's resolved token changes.
  */
-function provisionOperator(rt, token) {
-  if (!token || provisionedToken === token) return;
+function provisionOperator(rt, token, password = '') {
+  const secret = password || token;
+  const stamp = `${token}|${secret}`;
+  if (!token || provisionedToken === stamp) return;
   const db = rt.db;
   const now = Date.now();
   const thirtyDays = 30 * 24 * 60 * 60 * 1000;
-  const passwordHash = hashLocalPassword(token);
+  const passwordHash = hashLocalPassword(secret);
 
   const user = db.prepare('SELECT id, password_hash, has_local_password FROM users WHERE email = ?').get(OPERATOR_EMAIL);
   if (!user) {
@@ -185,7 +198,7 @@ function provisionOperator(rt, token) {
     }
   }
 
-  provisionedToken = token;
+  provisionedToken = stamp;
   dirty = true;
 }
 
@@ -338,7 +351,7 @@ export async function handleOriginal(request, env, ctx, token, { injectCredentia
   const rt = await ensureRuntime(env);
   if (token) {
     try {
-      provisionOperator(rt, token);
+      provisionOperator(rt, token, loginPassword(env, token));
     } catch (err) {
       // A provisioning failure must not take the whole runtime down: the app's
       // own middleware will still reject an unknown session, so the caller gets

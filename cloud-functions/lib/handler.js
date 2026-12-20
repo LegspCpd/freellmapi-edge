@@ -33,7 +33,7 @@
  */
 
 import crypto from 'node:crypto';
-import { randomSecret, deriveToken } from './auth.js';
+import { randomSecret, deriveToken, loginEmail, loginPassword } from './auth.js';
 import { signSession, verifySession, looksLikeSession } from './session.js';
 import { BUILD_SECRET } from './build-secret.js';
 import {
@@ -44,7 +44,6 @@ import * as api from './api.js';
 import { handleOriginal, runtimeStatus, scheduleDueTasks } from './legacy-app.js';
 
 const SESSION_SECRET_KEY = 'auth/session-secret';
-const DEFAULT_LOGIN_EMAIL = 'operator@edgeone';
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const ROTATED_SECRET_KEY = 'auth/token-secret';
 const FALLBACK_SECRET_KEY = 'auth/fallback-secret';
@@ -145,23 +144,6 @@ async function loadToken(env) {
   }
   tokenCache = { key: cacheKey, token: deriveToken(secret), source, at: Date.now() };
   return tokenCache;
-}
-
-/** The account the dashboard signs in with. */
-function loginEmail(env) {
-  const raw = env && env.EDGEONE_LOGIN_EMAIL ? String(env.EDGEONE_LOGIN_EMAIL) : DEFAULT_LOGIN_EMAIL;
-  return raw.trim().toLowerCase();
-}
-
-/** The password the dashboard signs in with.
- *
- *  EDGEONE_LOGIN_PASSWORD is the intended source. Without it the deploy-time
- *  access token still works as the password, so a deployment that has just
- *  been created is never locked out — but that token is only ever accepted as
- *  a LOGIN password; presenting it as a request credential gets a 401. */
-function loginPassword(env, token) {
-  const fromEnv = env && env.EDGEONE_LOGIN_PASSWORD ? String(env.EDGEONE_LOGIN_PASSWORD) : '';
-  return fromEnv || token || '';
 }
 
 /** HMAC key for dashboard sessions. A rotation stored in Blob wins, so the

@@ -85,7 +85,7 @@ async function signIn(env) {
     request: new Request('https://gw.example.com/api/auth/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'operator@edgeone', password: TOKEN }),
+      body: JSON.stringify({ email: env.EDGEONE_LOGIN_EMAIL || 'operator@edgeone', password: env.EDGEONE_LOGIN_PASSWORD || TOKEN }),
     }),
     env,
     waitUntil() {},
@@ -309,4 +309,43 @@ test('the database image persists to the store and survives an isolate restart',
   assert.equal(rt.fresh, false, 'restored from snapshot, not re-migrated');
   assert.ok(rt.restoredBytes > 1000);
   assert.equal(rt.db.prepare("SELECT COUNT(*) AS n FROM models WHERE model_id = 'probe/echo'").get().n, 1);
+});
+
+// ------------------------------------------------------ bodyless statuses
+
+test('a 204 from the original reaches the client as a 204, not a hang', async () => {
+  await resetAll();
+  const minted = await call('POST', '/api/settings/url-tokens', { body: { label: 'probe' } });
+  assert.equal(minted.status, 201, JSON.stringify(minted.json));
+  const id = minted.json.id;
+
+  // The route ends with `res.status(204).end()`: a Response may not carry a
+  // body for 204, and a bridge that tries anyway throws inside its callback
+  // and leaves the request pending until the platform times it out.
+  const revoked = await call('DELETE', `/api/settings/url-tokens/${id}`);
+  assert.equal(revoked.status, 204);
+  assert.equal(revoked.text, '');
+
+  const listed = await call('GET', '/api/settings/url-tokens');
+  const tokens = listed.json.tokens || [];
+  assert.ok(!tokens.some((t) => t.id === id && !t.revokedAt), 'the token is revoked');
+});
+
+// ------------------------------------------------------- reauth dialogs
+
+test('the dashboard password doubles as the reauth password for key export', async () => {
+  await resetAll();
+  const env = makeEnv({ EDGEONE_LOGIN_EMAIL: 'boss@example.com', EDGEONE_LOGIN_PASSWORD: 'S3cret#Passw0rd' });
+
+  const exported = await call('GET', '/api/keys/export', {
+    env, headers: { 'x-reauth-password': 'S3cret#Passw0rd' },
+  });
+  // Nothing to export on a fresh database: what matters is that the password
+  // got past the reauth gate (403 would mean it did not).
+  assert.notEqual(exported.status, 403, JSON.stringify(exported.json).slice(0, 160));
+
+  const denied = await call('GET', '/api/keys/export', {
+    env, headers: { 'x-reauth-password': 'wrong-password' },
+  });
+  assert.equal(denied.status, 403, 'a wrong password is refused');
 });

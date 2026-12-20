@@ -60,7 +60,7 @@ async function login(env, password = TOKEN) {
     request: new Request('https://gw.example.com/api/auth/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'operator@edgeone', password }),
+      body: JSON.stringify({ email: env.EDGEONE_LOGIN_EMAIL || 'operator@edgeone', password: password || env.EDGEONE_LOGIN_PASSWORD || TOKEN }),
     }),
     env,
     waitUntil: (p) => waits.push(p),

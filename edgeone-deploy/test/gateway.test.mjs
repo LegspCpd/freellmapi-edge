@@ -95,7 +95,7 @@ async function signIn(env) {
     request: new Request('https://gw.example.com/api/auth/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'operator@edgeone', password: TOKEN }),
+      body: JSON.stringify({ email: env.EDGEONE_LOGIN_EMAIL || 'operator@edgeone', password: env.EDGEONE_LOGIN_PASSWORD || TOKEN }),
     }),
     env,
     waitUntil() {},

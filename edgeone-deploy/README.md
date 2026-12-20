@@ -117,6 +117,12 @@ node edgeone-deploy/build/embed-sqljs-entry.js
 node edgeone-deploy/build/embed-sql-wasm.js
 ```
 
+## 已知限制
+
+- **备份是实例本地的**：`POST /api/backups` 把 dump 写到函数容器的临时目录（`os.tmpdir()`），同一个实例里能建、能列、能下载，但实例回收后就没了。真正的持久化是数据库快照那条路（Blob / Neon），不是备份文件。
+- **Ollama 模拟 / MCP 服务 / 更新检查**按上游默认关闭，打开要在仪表盘里配。
+- **登录与账号体系**：部署只有一套由环境变量配置的账号（`EDGEONE_LOGIN_EMAIL` / `EDGEONE_LOGIN_PASSWORD`），没有注册、OIDC、多用户；`/api/auth/oidc/*` 会明确拒绝。
+
 ## 验证
 
 ```bash
