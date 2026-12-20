@@ -79,6 +79,10 @@ function applyEnv(env, encryptionKey) {
     const v = env && env[k];
     if (v !== undefined && v !== null && String(v) !== '') process.env[k] = String(v);
   }
+  // The ported bundle has no repo checkout to walk for desktop/package.json
+  // (the original resolves the release version from that file, else null), so
+  // the platform-set version is provided via the documented env override.
+  process.env.FREEAPI_VERSION = '0.4.1-edgeone';
   // The ported app never binds a port, never opens a file DB, and never
   // serves the SPA itself (the platform serves client/dist as statics).
   process.env.FREEAPI_DB_PATH = ':memory:';

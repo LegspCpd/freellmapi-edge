@@ -1,5 +1,5 @@
 import { createRequire as __createRequire } from 'node:module';
-const require = __createRequire(import.meta.url);
+const require = __createRequire("file:///C:/bundle/original-app.mjs");
 
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -31386,14 +31386,14 @@ function getMigrationsDir(options) {
 }
 function getMigrationFileExtension(options) {
   if (options.migrationFileExtension) return options.migrationFileExtension;
-  return fileURLToPath(import.meta.url).endsWith(".ts") ? ".ts" : ".js";
+  return fileURLToPath("file:///C:/bundle/original-app.mjs").endsWith(".ts") ? ".ts" : ".js";
 }
 var __dirname, DEFAULT_MIGRATIONS_DIR, CREATE_MIGRATIONS_TABLE_SQL;
 var init_runner = __esm({
   "../server/src/db/migrate/runner.ts"() {
     "use strict";
     init_defaults();
-    __dirname = path3.dirname(fileURLToPath(import.meta.url));
+    __dirname = path3.dirname(fileURLToPath("file:///C:/bundle/original-app.mjs"));
     DEFAULT_MIGRATIONS_DIR = path3.resolve(__dirname, "../migrations");
     CREATE_MIGRATIONS_TABLE_SQL = `
   CREATE TABLE IF NOT EXISTS migrations (
@@ -31441,7 +31441,7 @@ var runtimeRequire, nodeSqliteFactory;
 var init_node_sqlite = __esm({
   "../server/src/db/node-sqlite.ts"() {
     "use strict";
-    runtimeRequire = createRequire(import.meta.url);
+    runtimeRequire = createRequire("file:///C:/bundle/original-app.mjs");
     nodeSqliteFactory = (resolvedPath) => {
       const { DatabaseSync } = loadNodeSqlite();
       const raw = new DatabaseSync(resolvedPath);
@@ -31651,9 +31651,9 @@ var init_db = __esm({
     init_crypto();
     init_file_permissions();
     init_node_sqlite();
-    __dirname2 = path4.dirname(fileURLToPath2(import.meta.url));
+    __dirname2 = path4.dirname(fileURLToPath2("file:///C:/bundle/original-app.mjs"));
     DB_PATH = path4.resolve(__dirname2, "../../data/freeapi.db");
-    runtimeRequire2 = createRequire2(import.meta.url);
+    runtimeRequire2 = createRequire2("file:///C:/bundle/original-app.mjs");
     warnedUnhardenedDataDir = false;
     keyStoreDecryptable = null;
   }
@@ -135082,7 +135082,7 @@ function readVersion(file2) {
 function findDesktopVersion() {
   let dir;
   try {
-    dir = path7.dirname(fileURLToPath3(import.meta.url));
+    dir = path7.dirname(fileURLToPath3("file:///C:/bundle/original-app.mjs"));
   } catch {
     return null;
   }
@@ -144908,7 +144908,7 @@ function parseCspUpgradeInsecureRequests() {
 var EXPORT_RATE_LIMIT_RPM = 10;
 var REVEAL_RATE_LIMIT_RPM = 60;
 var REVEAL_PATH_RE = /^\/[^/]+\/reveal\/?$/;
-var __dirname3 = path9.dirname(fileURLToPath4(import.meta.url));
+var __dirname3 = path9.dirname(fileURLToPath4("file:///C:/bundle/original-app.mjs"));
 var DEFAULT_DASHBOARD_ORIGINS = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",

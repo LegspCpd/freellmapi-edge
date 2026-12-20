@@ -185,8 +185,9 @@ test('settings sub-endpoints answer in the original shapes', async () => {
 
   const version = await call('GET', '/api/settings/version');
   assert.equal(version.status, 200);
-  assert.equal(typeof version.json.version, 'string');
-  assert.notEqual(version.json.version, '0.2.1-edgeone', 'the original version, not the old stub');
+  // The port pins FREEAPI_VERSION because the bundled app cannot find
+  // desktop/package.json in an uploaded function tree.
+  assert.equal(version.json.version, '0.4.1-edgeone');
 });
 
 test('profiles, fallback, health and logs come from the ported original', async () => {

@@ -22,7 +22,12 @@
  * node_modules via nodePaths and inlines them; the lazy `await import()` in
  * the proxy code still works (it resolves to the bundled module).
  *
- * Output: cloud-functions/lib/original-app.mjs  (ESM, Node 18 target)
+ * Output: cloud-functions/lib/original-app.mjs  (ESM, Node 18 target), with a
+ * post-pass that strips every `import.meta.url` literal: the EdgeOne panel
+ * builds the uploaded tree into an iife, where `import.meta` is empty and any
+ * top-level use throws. All the bundle needs a module URL for is a createRequire
+ * base and two `__dirname`s for the disabled static-asset paths, so a constant
+ * fake URL is substituted (see POST_IMPORT_META below).
  *
  * Usage (from edgeone-deploy):  node build/bundle-original.js
  */
@@ -30,6 +35,24 @@
 const fs = require('fs');
 const path = require('path');
 const esbuild = require(path.resolve(__dirname, '..', '..', 'node_modules', 'esbuild'));
+
+/** Replaced for every `import.meta.url` occurrence in the emitted bundle.
+ *
+ *  Two kinds of consumer read it, and the form must satisfy both on every
+ *  platform (the runtime is Linux, dev boxes may be Windows):
+ *
+ *   - `createRequire(url)`: accepts an absolute path or a file: URL with an
+ *     absolute path; resolves bare specifiers relative to it (used by the
+ *     bundled express/debug to load node builtins like 'tty').
+ *   - `fileURLToPath(url)`: needs an absolute path in the URL.
+ *
+ *  `file:///C:/bundle/original-app.mjs` has pathname `/C:/bundle/...`, which
+ *  is absolute on POSIX and Windows alike; `fileURLToPath` yields a harmless
+ *  non-existent path, and nothing in the bundle reads from it — the
+ *  `__dirname` sites feed static-asset paths that `serveStaticAssets=false`
+ *  never touches, and the migration/DB `__dirname`s resolve paths that are
+ *  overridden by the port (`:memory:` DB, no migrations dir read). */
+const FAKE_URL = '"file:///C:/bundle/original-app.mjs"';
 
 const ROOT = path.resolve(__dirname, '..');
 const REPO = path.resolve(ROOT, '..');
@@ -94,11 +117,30 @@ fs.writeFileSync(entryFile, ENTRY, 'utf8');
     // The bundle is ESM but carries CJS dependencies (express, body-parser,
     // debug) that call require('tty') etc. esbuild's fallback throws
     // 'Dynamic require of "x" is not supported' without a real require, so
-    // create one bound to this file. It must be the first statement.
+    // create one bound to a fixed URL: import.meta.url is empty under the
+    // platform's iife output, so the banner must not reference it.
     banner: {
-      js: "import { createRequire as __createRequire } from 'node:module';\nconst require = __createRequire(import.meta.url);\n",
+      js: `import { createRequire as __createRequire } from 'node:module';\nconst require = __createRequire(${FAKE_URL});\n`,
     },
   });
+
+  // Post-pass: neutralize every remaining `import.meta.url` in the emitted
+  // bundle (module-scope __dirname/__filename computations and lazy
+  // createRequire bases inside bundled CJS/ESM shims). Checked, not silent:
+  // an unexpected import.meta form left behind fails the build.
+  let src = fs.readFileSync(OUT, 'utf8');
+  const before = (src.match(/import\.meta/g) || []).length;
+  src = src.split('import.meta.url').join(FAKE_URL);
+  fs.writeFileSync(OUT, src, 'utf8');
+  const left = (src.match(/import\.meta/g) || []).length;
+  if (left > 0) {
+    console.error(`[bundle-original] FAILED: ${left} import.meta sites remain after substitution (had ${before} import.meta.url)`);
+    for (const line of src.split('\n')) {
+      if (line.includes('import.meta')) console.error(`  ${line.trim().slice(0, 140)}`);
+    }
+    process.exit(1);
+  }
+  console.log(`[bundle-original] import.meta.url neutralized: ${before} -> 0`);
   const inputs = Object.keys(result.metafile.inputs).length;
   const bytes = fs.statSync(OUT).size;
   console.log(`[bundle-original] ${inputs} modules -> ${path.relative(REPO, OUT)} (${bytes} bytes) in ${Date.now() - t0} ms`);
