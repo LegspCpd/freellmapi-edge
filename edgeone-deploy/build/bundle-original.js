@@ -79,6 +79,7 @@ export { startBackupScheduler } from ${src('services', 'backups.ts')};
 export { startRetentionSweep } from ${src('services', 'request-retention.ts')};
 export { generateSetupCode, getSetupCode, setupCodeMatches, clearSetupCode } from ${src('lib', 'setup-code.ts')};
 export { restoreProxySettings, flushProxyCache, proxyFetch } from ${src('lib', 'proxy.ts')};
+export { backupDbNow } from ${src('lib', 'db-backup.ts')};
 export { loadCacheFromDb, getCacheStats, clearCache } from ${src('services', 'cache.ts')};
 export { cleanupExpiredCooldowns, setCooldown, isOnCooldown } from ${src('services', 'ratelimit.ts')};
 export { applyDeclarativeConfigFromEnv, applyDeclarativeConfig } from ${src('services', 'declarative-config.ts')};

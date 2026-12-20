@@ -308,3 +308,16 @@ test('rotating the session key invalidates every issued session', async () => {
   const again = await call('GET', '/api/keys', { token: session });
   assert.equal(again.status, 401, 'and it cannot read the dashboard');
 });
+
+test('a deep dashboard route serves the SPA even without an Accept header', async () => {
+  // Browsers send `text/html`; link previews and curl send `*/*` or nothing and
+  // are still asking for a page.
+  for (const headers of [{ accept: 'text/html' }, { accept: '*/*' }, {}]) {
+    const r = await call('GET', '/models', { token: null, headers });
+    assert.equal(r.status, 200, JSON.stringify(headers));
+    assert.match(r.text, /<html/i);
+  }
+  // An asset path stays a 404 rather than being turned into the dashboard.
+  const asset = await call('GET', '/missing.js', { token: null, headers: { accept: '*/*' } });
+  assert.equal(asset.status, 404);
+});

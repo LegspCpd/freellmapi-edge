@@ -38,6 +38,7 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDb } from './sqlite.js';
@@ -64,23 +65,21 @@ function snapshotKey() { return `${SNAPSHOT_KEY}:v${SCHEMA_VERSION}`; }
 /** Env the bundled server reads. Mirrored onto process.env because the
  *  original reads it directly in ~50 places (loadConfig, crypto, limiters). */
 function applyEnv(env, encryptionKey) {
-  const wanted = [
-    'PROXY_RATE_LIMIT_RPM', 'ADMIN_RATE_LIMIT_RPM', 'REQUEST_BODY_LIMIT_MB',
-    'DASHBOARD_ORIGINS', 'ALLOWED_HOSTS', 'TRUST_PROXY', 'CSP_UPGRADE_INSECURE_REQUESTS',
-    'OIDC_ISSUER', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_REDIRECT_URI',
-    // Outbound proxy controls. The original reads these straight from
-    // process.env (lib/proxy.ts readEnv), and the platform delivers them on
-    // context.env, so they must be mirrored or an operator's proxy config is
-    // silently ignored. Loopback/private upstreams still go direct unless
-    // FREEAPI_PROXY_LOCAL_DESTINATIONS says otherwise (lib/proxy.ts:567).
-    'PROXY_URL', 'PROXY_MODE', 'PROXY_REQUIRED_PLATFORMS', 'NO_PROXY',
-    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
-    'FREEAPI_PROXY_LOCAL_DESTINATIONS', 'FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS',
-    'OLLAMA_EMULATION_ENABLED', 'FREEAPI_DB_DIR_HARDENING',
-  ];
-  for (const k of wanted) {
-    const v = env && env[k];
-    if (v !== undefined && v !== null && String(v) !== '') process.env[k] = String(v);
+  // Mirror the platform's environment into process.env wholesale.
+  //
+  // The platform hands configuration to a function on `context.env`, while all
+  // 200-odd reads in the original go through `process.env` — some directly,
+  // some through helpers (readEnv, bool(), the proxy and cache readers), so a
+  // hand-maintained allow-list silently ignores whatever it forgets. Only the
+  // process variables the platform itself owns are left alone.
+  const PLATFORM_OWNED = new Set([
+    'PATH', 'HOME', 'PWD', 'OLDPWD', 'SHELL', 'TMPDIR', 'TMP', 'TEMP',
+    'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'NODE_PATH', '_',
+  ]);
+  for (const [key, value] of Object.entries(env || {})) {
+    if (PLATFORM_OWNED.has(key)) continue;
+    if (typeof value !== 'string' || value === '') continue;
+    process.env[key] = value;
   }
   // The ported bundle has no repo checkout to walk for desktop/package.json
   // (the original resolves the release version from that file, else null), so
@@ -281,6 +280,13 @@ async function boot(env) {
   try { original.restoreProxySettings(); } catch (e) { console.warn(`[legacy] restoreProxySettings: ${e?.message}`); }
   try { original.loadCacheFromDb(); } catch (e) { console.warn(`[legacy] loadCacheFromDb: ${e?.message}`); }
   try { original.applyDeclarativeConfigFromEnv(); } catch (e) { console.warn(`[legacy] declarative config: ${e?.message}`); }
+  // index.ts does this once at boot, while the database is quiet: cooldown rows
+  // for models nobody asks about any more would otherwise sit in the table
+  // forever and weigh down every rollup.
+  try {
+    const swept = original.cleanupExpiredCooldowns();
+    if (swept > 0) console.log(`[legacy] cleared ${swept} expired cooldown(s) at boot`);
+  } catch (e) { console.warn(`[legacy] cleanupExpiredCooldowns: ${e?.message}`); }
   try { original.cleanupExpiredCooldowns(); } catch { /* idle cleanup */ }
 
   return {
@@ -391,6 +397,22 @@ const JOBS = [
   { name: 'custom-model-sync', everyMs: 30 * 60_000, run: (rt) => rt.original.runCustomModelSync(rt.db) },
   { name: 'builtin-discovery', everyMs: 30 * 60_000, run: (rt) => rt.original.runBuiltinModelDiscovery() },
   { name: 'catalog-sync', everyMs: 6 * 60 * 60_000, run: (rt) => rt.original.syncCatalog(false) },
+  { name: 'db-backup', everyMs: 15 * 60_000, run: (rt) => {
+      // The original's pump uploads the database FILE to FREEAPI_DB_BACKUP_URL/
+      // TARGET/PATH on an interval; here the database lives in memory, so the
+      // image is written to the temp path first and the original's own
+      // encryption + upload runs on it. Skipped entirely when no target is set
+      // (backupDbNow says 'not configured' by itself, but there is no reason to
+      // dump 50 KB every 15 minutes for that).
+      const target = process.env.FREEAPI_DB_BACKUP_TARGET
+        || process.env.FREEAPI_DB_BACKUP_URL
+        || process.env.FREEAPI_DB_BACKUP_PATH
+        || '';
+      if (!target.trim()) return;
+      const file = process.env.FREEAPI_DB_PATH;
+      fs.writeFileSync(file, Buffer.from(rt.db.raw.export()));
+      return rt.original.backupDbNow(rt.db, file);
+    } },
   { name: 'retention', everyMs: 60 * 60_000, run: (rt) => {
       const nowMs = Date.now();
       rt.original.pruneRequestAnalytics({ db: rt.db, force: true });

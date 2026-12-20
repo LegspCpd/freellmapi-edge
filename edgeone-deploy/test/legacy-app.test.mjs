@@ -349,3 +349,29 @@ test('the dashboard password doubles as the reauth password for key export', asy
   });
   assert.equal(denied.status, 403, 'a wrong password is refused');
 });
+
+// ---------------------------------------------------------- env mirroring
+
+test('every variable the original reads is mirrored from the platform env', async () => {
+  await resetAll();
+  // The platform delivers configuration on context.env; the original reads
+  // process.env. Anything not mirrored is silently ignored, so pick a few from
+  // different subsystems and assert they land.
+  const env = makeEnv({
+    FALLBACK_TIME_BUDGET_MS: '4321',
+    HEALTH_CHECK_INTERVAL_MS: '60000',
+    RESPONSE_CACHE_TTL_SECONDS: '120',
+    FREEAPI_DB_BACKUP_URL: 'https://backup.example.com/db',
+    IMAGE_NORMALIZE_QUALITY: '77',
+  });
+  await legacy.ensureRuntime(env);
+  assert.equal(process.env.FALLBACK_TIME_BUDGET_MS, '4321');
+  assert.equal(process.env.HEALTH_CHECK_INTERVAL_MS, '60000');
+  assert.equal(process.env.RESPONSE_CACHE_TTL_SECONDS, '120');
+  assert.equal(process.env.FREEAPI_DB_BACKUP_URL, 'https://backup.example.com/db');
+  assert.equal(process.env.IMAGE_NORMALIZE_QUALITY, '77');
+
+  // The ones this module pins must NOT be taken from the environment.
+  assert.notEqual(process.env.FREEAPI_DB_PATH, ':memory:');
+  assert.equal(process.env.CLIENT_DIST, '');
+});

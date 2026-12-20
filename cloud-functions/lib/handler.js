@@ -573,8 +573,12 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
  *  therefore shipped with the function (cloudFunctions.nodejs.includeFiles)
  *  and read from disk; the fetch stays as a last resort. */
 const SPA_INDEX_PATHS = [
+  // Where the platform puts it (cloudFunctions.nodejs.includeFiles).
   'included_files/cloud-functions/lib/dashboard-index.html',
-  '../../client/dist/index.html',
+  // Local runs: the test suite runs from edgeone-deploy/, a script from the
+  // repo root.
+  '../client/dist/index.html',
+  'client/dist/index.html',
 ];
 
 async function spaFallback(request) {
@@ -711,9 +715,18 @@ export async function handleRequest(context) {
       return legacy;
     }
 
-    // HTML navigations to dashboard routes (e.g. /models, /keys): serve the SPA.
+    // Anything left is a dashboard route (/models, /keys, /wrapped …): hand the
+    // SPA's index.html to the client router. A browser sends
+    // `Accept: text/html`; link previews, `curl` and some native clients send
+    // `*/*` or nothing, and they are still asking for a page — a path with no
+    // file extension is a route, not an asset. Paths under /api and /v1 were
+    // already answered above, so this cannot swallow an API 404.
     const accept = request.headers.get('accept') || '';
-    if (method === 'GET' && accept.includes('text/html')) {
+    const looksLikeRoute = !/\.[A-Za-z0-9]{1,8}$/.test(path);
+    if (method === 'GET' && (accept.includes('text/html') || (looksLikeRoute && accept.includes('*/*')))) {
+      return spaFallback(request);
+    }
+    if (method === 'GET' && accept === '' && looksLikeRoute) {
       return spaFallback(request);
     }
 
