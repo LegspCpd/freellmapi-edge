@@ -4,8 +4,10 @@
  * import.meta is unusable and reading files next to the bundle is unsafe, so
  * the runtime embeds the bytes instead of fs.readFileSync-ing them.
  *
- * Usage (from the repo root):  node edgeone-deploy/build/embed-sql-wasm.js
- * Regenerate whenever cloud-functions/node_modules/sql.js is updated.
+ * Usage (from the repo root, with sql.js installed — it is a devDependency,
+ * so run `npm ci` in cloud-functions WITHOUT --omit=dev first):
+ *   node edgeone-deploy/build/embed-sql-wasm.js
+ * Regenerate whenever cloud-functions/package.json bumps sql.js.
  */
 
 const fs = require('fs');
@@ -14,6 +16,11 @@ const path = require('path');
 const REPO = path.resolve(__dirname, '..', '..');
 const WASM = path.join(REPO, 'cloud-functions', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
 const OUT = path.join(REPO, 'cloud-functions', 'lib', 'sql-wasm-b64.js');
+
+if (!fs.existsSync(WASM)) {
+  console.error(`[embed-sql-wasm] ${WASM} not found. sql.js is a devDependency (the runtime uses the vendored lib/sqljs-entry.js + this file instead of the 21 MB package). Run: cd cloud-functions && npm ci`);
+  process.exit(1);
+}
 
 const bytes = fs.readFileSync(WASM);
 const b64 = bytes.toString('base64');

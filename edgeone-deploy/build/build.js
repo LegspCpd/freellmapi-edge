@@ -5,27 +5,24 @@
  *    (build/bundle-original.js) so the copy below can never be stale.
  * 2. Resolve the access token (env EDGEONE_ACCESS_TOKEN with the strength
  *    gate; else derived from EDGEONE_TOKEN_SECRET; else random).
- * 3. Assemble `.deploy/` as a site root:
+ * 3. Assemble `.deploy/` as the static site root:
  *      index.html                    the official dashboard (client/dist)
  *      assets/…                      the dashboard's hashed bundles
- *      cloud-functions/index.js      route entry files (re-export onRequest)
- *      cloud-functions/api/[[default]].js
- *      cloud-functions/v1/[[default]].js  … (v1beta, mcp)
- *      cloud-functions/lib/handler.js   the catch-all Node Function
- *      cloud-functions/lib/*.js      gateway + legacy-app modules
- *      cloud-functions/node_modules/…  runtime deps (installed by the panel
- *                                     build command, see the copyDir(SRC) note)
  *      edgeone.json                  response headers
- * 4. Print the token as the LAST lines of the build log.
+ * 4. Write this build's secret into cloud-functions/lib/build-secret.js
+ *    so the runtime derives exactly the token printed below.
+ * 5. Print the token as the LAST lines of the build log.
  *
- * The platform scans the OUTPUT directory for a top-level `cloud-functions/`
- * folder: with the functions one level down (edgeone-deploy/cloud-functions)
- * it treats the project as pure static and never deploys them. The output
- * directory therefore gets a top-level `cloud-functions/`.
+ * The functions are NOT copied into the output directory. The platform CLI
+ * resolves `cloud-functions/` (or `node-functions/`) against process.cwd(),
+ * i.e. the REPO ROOT, after the build script has run, and bundles each route
+ * file itself (see Dte() in the edgeone CLI). A second copy under .deploy/
+ * only doubled what the function builder had to ingest.
  *
- * The function's runtime dependencies (sql.js, Neon driver, pages-blob) are
- * installed by the build command with `npm ci` in REPO/cloud-functions; the
- * builder only copies that tree into the output, it does not install.
+ * The function's runtime dependencies (Neon driver, pages-blob) are installed
+ * by the build command with `npm ci --omit=dev` in REPO/cloud-functions;
+ * sql.js is a devDependency only — the runtime uses the vendored
+ * lib/sqljs-entry.js + lib/sql-wasm-b64.js instead of the 21 MB package.
  *
  * Usage (from the repo root):
  *   node edgeone-deploy/build/build.js                 build + print token
@@ -46,7 +43,7 @@ const ROOT = path.resolve(__dirname, '..');
 const REPO = path.resolve(ROOT, '..');
 const SRC = path.join(REPO, 'cloud-functions');
 const OUT = path.join(ROOT, '.deploy');
-const FUNCTIONS_OUT = path.join(OUT, 'cloud-functions');
+const BUILD_SECRET = path.join(SRC, 'lib', 'build-secret.js');
 const CLIENT_DIST = path.join(REPO, 'client', 'dist');
 const BUNDLE_SCRIPT = path.join(__dirname, 'bundle-original.js');
 const BUNDLED_MODULE = path.join(SRC, 'lib', 'original-app.mjs');
@@ -60,6 +57,22 @@ async function loadAuth() {
 }
 
 function rmrf(p) { fs.rmSync(p, { recursive: true, force: true }); }
+
+/** Put the empty stub back over cloud-functions/lib/build-secret.js.
+ *
+ *  Only for non-CI builds: the platform's builder bundles cloud-functions/
+ *  AFTER this script exits, so in CI the embedded value has to stay. On a
+ *  developer's machine nothing bundles it afterwards and a real secret would
+ *  be left in a tracked file, so the stub is restored. A no-op when the build
+ *  embedded nothing (pinned token / EDGEONE_ACCESS_TOKEN). */
+function restoreSecretStub(embedded) {
+  if (process.env.CI || !embedded) return;
+  fs.writeFileSync(
+    BUILD_SECRET,
+    "/** Source stub (always empty in git). build/build.js writes the build's\n *  real secret here in place while assembling the deploy, and restores this\n *  empty stub when it finishes — never commit a non-empty value. */\nexport const BUILD_SECRET = '';\n",
+    'utf8',
+  );
+}
 
 function collect(dir, base = '') {
   const out = [];
@@ -137,22 +150,20 @@ async function build({ withClient = true, withBundle = true } = {}) {
   rmrf(OUT);
   fs.mkdirSync(OUT, { recursive: true });
 
-  // Node Functions tree (source of truth), including the vendored deps and the
-  // route entry files. The platform scans the OUTPUT directory for a
-  // top-level `cloud-functions/`; placing them one level down makes it treat
-  // the project as pure static (no functions deployed). Route entry files
-  // (index.js, api/[[default]].js, v1/[[default]].js, ...) re-export
-  // onRequest, which is how the platform derives the routes.
-  copyDir(SRC, FUNCTIONS_OUT);
+  // The functions stay where they are: the platform CLI bundles
+  // cloud-functions/ from the repo root itself. Nothing is copied here.
 
   // Embed this build's secret so the runtime derives exactly the token printed
-  // below. The source keeps an empty stub; only the uploaded copy is rewritten.
+  // below. The committed file is an empty stub; the build rewrites it in
+  // place, and the platform CLI bundles cloud-functions/ only AFTER this
+  // script exits, so the value must survive until then. On a developer's
+  // machine that would leave a real secret in a tracked file, so a non-CI
+  // build restores the empty stub on exit (see restoreSecretStub).
   // A manual or pinned token build embeds nothing: the env var is the token.
   const embedded = resolved.secret || '';
   fs.writeFileSync(
-    path.join(FUNCTIONS_OUT, 'lib', 'build-secret.js'),
-    `export const BUILD_SECRET = '${embedded}';
-`,
+    BUILD_SECRET,
+    `export const BUILD_SECRET = '${embedded}';\n`,
     'utf8',
   );
 
@@ -227,7 +238,9 @@ function printToken(resolved) {
     withClient: !args.has('--no-client'),
     withBundle: !args.has('--no-bundle'),
   });
-  if (!r) return;
-  console.log(`[build] ${r.files} files, ${r.bytes} bytes -> ${r.outDir}`);
-  printToken(r);
+  if (r) {
+    console.log(`[build] ${r.files} files, ${r.bytes} bytes -> ${r.outDir}`);
+    printToken(r);
+  }
+  restoreSecretStub(r ? r.secret : '');
 })();
