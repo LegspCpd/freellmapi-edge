@@ -1,5 +1,5 @@
 /**
- * Build script for the EdgeOne Makers direct-upload bundle.
+ * Build script for the EdgeOne Makers panel (Git) build.
  *
  * 1. Bundle the original server into cloud-functions/lib/original-app.mjs
  *    (build/bundle-original.js) so the copy below can never be stale.
@@ -13,18 +13,25 @@
  *      cloud-functions/v1/[[default]].js  … (v1beta, mcp)
  *      cloud-functions/lib/handler.js   the catch-all Node Function
  *      cloud-functions/lib/*.js      gateway + legacy-app modules
- *      cloud-functions/node_modules/…  vendored runtime deps
+ *      cloud-functions/node_modules/…  runtime deps (installed by the panel
+ *                                     build command, see the copyDir(SRC) note)
  *      edgeone.json                  response headers
  * 4. Print the token as the LAST lines of the build log.
  *
- * Direct-upload projects run no `npm install` on the platform, so the
- * function's dependencies must already be inside the uploaded tree.
+ * The platform scans the OUTPUT directory for a top-level `cloud-functions/`
+ * folder: with the functions one level down (edgeone-deploy/cloud-functions)
+ * it treats the project as pure static and never deploys them. The output
+ * directory therefore gets a top-level `cloud-functions/`.
  *
- * Usage:
- *   node build/build.js                 build + print token
- *   node build/build.js --print-token   print token only (no build)
- *   node build/build.js --no-client     skip the dashboard bundle
- *   node build/build.js --no-bundle     skip the original-server bundle step
+ * The function's runtime dependencies (sql.js, Neon driver, pages-blob) are
+ * installed by the build command with `npm ci` in REPO/cloud-functions; the
+ * builder only copies that tree into the output, it does not install.
+ *
+ * Usage (from the repo root):
+ *   node edgeone-deploy/build/build.js                 build + print token
+ *   node edgeone-deploy/build/build.js --print-token   print token only (no build)
+ *   node edgeone-deploy/build/build.js --no-client     skip the dashboard bundle
+ *   node edgeone-deploy/build/build.js --no-bundle     skip the server bundle step
  *
  * Exit codes: 0 ok, 2 weak/invalid EDGEONE_ACCESS_TOKEN, 3 file too large,
  * 4 the dashboard bundle is missing and --no-client was not passed,
@@ -37,7 +44,7 @@ const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const REPO = path.resolve(ROOT, '..');
-const SRC = path.join(ROOT, 'cloud-functions');
+const SRC = path.join(REPO, 'cloud-functions');
 const OUT = path.join(ROOT, '.deploy');
 const FUNCTIONS_OUT = path.join(OUT, 'cloud-functions');
 const CLIENT_DIST = path.join(REPO, 'client', 'dist');
@@ -131,11 +138,10 @@ async function build({ withClient = true, withBundle = true } = {}) {
   fs.mkdirSync(OUT, { recursive: true });
 
   // Node Functions tree (source of truth), including the vendored deps and the
-  // route entry files. The direct-upload Node Functions layout puts them under a
-  // root-level `cloud-functions/` directory; `functions/` is the Edge Functions
-  // dir and is built for a different runtime (esbuild there errors on node:crypto,
-  // and "No server-handler detected" means nothing was registered). Route entry
-  // files (index.js, api/[[default]].js, v1/[[default]].js, ...) re-export
+  // route entry files. The platform scans the OUTPUT directory for a
+  // top-level `cloud-functions/`; placing them one level down makes it treat
+  // the project as pure static (no functions deployed). Route entry files
+  // (index.js, api/[[default]].js, v1/[[default]].js, ...) re-export
   // onRequest, which is how the platform derives the routes.
   copyDir(SRC, FUNCTIONS_OUT);
 

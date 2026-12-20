@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Tests for the dashboard surface after the port: `/api/*` is served by the
  * PORTED ORIGINAL backend (lib/legacy-app.js + lib/original-app.mjs, the
  * bundle of server/src), while the EdgeOne access token still gates it and
@@ -12,12 +12,12 @@
 
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveToken } from '../cloud-functions/lib/auth.js';
+import { deriveToken } from '../../cloud-functions/lib/auth.js';
 import { resetStores, memStores, BUILD_SECRET } from './harness.mjs';
 
-const { onRequest } = await import('../cloud-functions/lib/handler.js');
-const { _resetStores, setConfig } = await import('../cloud-functions/lib/store.js');
-const { _resetRuntime } = await import('../cloud-functions/lib/legacy-app.js');
+const { onRequest } = await import('../../cloud-functions/lib/handler.js');
+const { _resetStores, setConfig } = await import('../../cloud-functions/lib/store.js');
+const { _resetRuntime } = await import('../../cloud-functions/lib/legacy-app.js');
 
 // Each test starts from a fresh isolate: runtime forgotten, store cleared, and
 // the periodic jobs marked as just-run so no test triggers a catalog-sync
@@ -162,7 +162,7 @@ test('reveal accepts the access token re-entered as the dashboard password', asy
   assert.equal(ok.json.key, 'gsk_secretvalue123');
 
   // Stored as a salted scrypt hash 鈥?the token itself is not in password_hash.
-  const { ensureRuntime } = await import('../cloud-functions/lib/legacy-app.js');
+  const { ensureRuntime } = await import('../../cloud-functions/lib/legacy-app.js');
   const rt = await ensureRuntime({ EDGEONE_TOKEN_SECRET: SECRET, NO_PROXY: '127.0.0.1,localhost' });
   const row = rt.db.prepare("SELECT password_hash, has_local_password FROM users WHERE email = 'operator@edgeone'").get();
   assert.equal(Number(row.has_local_password), 1);

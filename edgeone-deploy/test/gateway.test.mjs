@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Local test for the EdgeOne gateway after the full port. No EdgeOne
  * credentials needed.
  *
@@ -16,12 +16,12 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { deriveToken, strengthOk, resolveToken } from '../cloud-functions/lib/auth.js';
+import { deriveToken, strengthOk, resolveToken } from '../../cloud-functions/lib/auth.js';
 import { resetStores, memStores, BUILD_SECRET } from './harness.mjs';
 
-const { onRequest } = await import('../cloud-functions/lib/handler.js');
-const { _resetStores, setConfig } = await import('../cloud-functions/lib/store.js');
-const { _resetRuntime } = await import('../cloud-functions/lib/legacy-app.js');
+const { onRequest } = await import('../../cloud-functions/lib/handler.js');
+const { _resetStores, setConfig } = await import('../../cloud-functions/lib/store.js');
+const { _resetRuntime } = await import('../../cloud-functions/lib/legacy-app.js');
 
 beforeEach(async () => {
   await _resetRuntime();

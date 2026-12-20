@@ -28,3 +28,8 @@ monetization/
 
 # Personal Claude Code settings (see CONTRIBUTING.md)
 .claude/settings.local.json
+
+# EdgeOne Node Functions: the probe is a temporary diagnostic route, not part
+# of the release.
+/cloud-functions/probe-dbg.js
+

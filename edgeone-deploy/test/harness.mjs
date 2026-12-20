@@ -11,6 +11,19 @@
  */
 
 import { mock } from 'node:test';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+
+// The function's runtime deps live in <repo>/cloud-functions/node_modules,
+// which is not on any ancestor lookup path of this test dir. mock.module()
+// keys the mock by the RESOLVED module URL, so resolve the bare specifier
+// exactly as the function sources do (from cloud-functions/lib/) and register
+// the mock against that same URL.
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FN_LIB = path.resolve(HERE, '../../cloud-functions/lib');
+const fnRequire = createRequire(path.join(FN_LIB, 'resolve-base.js'));
+const PAGES_BLOB = pathToFileURL(fnRequire.resolve('@edgeone/pages-blob')).href;
 
 export const memStores = new Map(); // namespace -> Map(key -> string)
 
@@ -33,7 +46,9 @@ export function memStore(name) {
   };
 }
 
-mock.module('@edgeone/pages-blob', {
+// mock.module resolves bare specifiers relative to the caller, so the mock is
+// registered under the same URL the function bundle will resolve to.
+mock.module(PAGES_BLOB, {
   namedExports: { getStore: (name) => memStore(name), listStores: async () => ({ stores: [] }) },
 });
 
@@ -45,7 +60,7 @@ mock.module('@edgeone/pages-blob', {
  * path is exercised, and so both derive the same token from it. */
 export const BUILD_SECRET = 'd4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f';
 
-mock.module('../cloud-functions/lib/build-secret.js', {
+mock.module('../../cloud-functions/lib/build-secret.js', {
   exports: { BUILD_SECRET },
 });
 

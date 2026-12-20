@@ -26,9 +26,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resetStores, memStores } from './harness.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DRIVER_URL = pathToFileURL(
-  path.resolve(HERE, '../cloud-functions/node_modules/@neondatabase/serverless/index.mjs'),
-).href;
+// The driver's package exports split by syntax: `import` -> index.mjs,
+// `require` -> index.js. pg-store.js is ESM, so the mock must target the
+// ESM entry: resolving with createRequire() would hand back index.js and the
+// mock would never apply. The package sits in cloud-functions/node_modules,
+// which is not on this test dir's lookup path, hence the explicit file URL.
+const DRIVER_URL = pathToFileURL(path.join(
+  HERE, '../../cloud-functions/node_modules/@neondatabase/serverless/index.mjs',
+)).href;
 
 // ------------------------------------------------------------- fake driver
 
@@ -122,8 +127,8 @@ async function runSql(url, text, params) {
 
 mock.module(DRIVER_URL, { exports: { neon: fakeNeon } });
 
-const { pgStore } = await import('../cloud-functions/lib/pg-store.js');
-const store = await import('../cloud-functions/lib/store.js');
+const { pgStore } = await import('../../cloud-functions/lib/pg-store.js');
+const store = await import('../../cloud-functions/lib/store.js');
 const {
   NS, configureStorage, storageBackend, _resetStores,
   putRow, getRow, deleteRow, listRows, countRows,

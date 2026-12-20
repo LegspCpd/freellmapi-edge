@@ -58,7 +58,7 @@ const ROOT = path.resolve(__dirname, '..');
 const REPO = path.resolve(ROOT, '..');
 const SERVER = path.join(REPO, 'server', 'src');
 const SHIMS = path.join(ROOT, 'build', 'shims');
-const OUT = path.join(ROOT, 'cloud-functions', 'lib', 'original-app.mjs');
+const OUT = path.join(REPO, 'cloud-functions', 'lib', 'original-app.mjs');
 
 const src = (...p) => JSON.stringify(path.join(SERVER, ...p).replace(/\\/g, '/'));
 const ENTRY = `

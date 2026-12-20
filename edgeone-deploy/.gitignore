@@ -10,5 +10,3 @@ filelist.json
 files-list.json
 prepare-args.json
 _uploadid.txt
-# Temporary diagnostic route, not part of the release
-/cloud-functions/probe-dbg.js

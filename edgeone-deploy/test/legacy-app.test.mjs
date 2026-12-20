@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Tests for the full port of the original server (lib/legacy-app.js,
  * lib/sqlite.js, lib/express-bridge.js, lib/original-app.mjs).
  *
@@ -15,13 +15,13 @@ import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { resetStores } from './harness.mjs';
-import { deriveToken } from '../cloud-functions/lib/auth.js';
+import { deriveToken } from '../../cloud-functions/lib/auth.js';
 
-const { onRequest } = await import('../cloud-functions/lib/handler.js');
-const { _resetStores } = await import('../cloud-functions/lib/store.js');
-const { setConfig } = await import('../cloud-functions/lib/store.js');
-const { openDb } = await import('../cloud-functions/lib/sqlite.js');
-const legacy = await import('../cloud-functions/lib/legacy-app.js');
+const { onRequest } = await import('../../cloud-functions/lib/handler.js');
+const { _resetStores } = await import('../../cloud-functions/lib/store.js');
+const { setConfig } = await import('../../cloud-functions/lib/store.js');
+const { openDb } = await import('../../cloud-functions/lib/sqlite.js');
+const legacy = await import('../../cloud-functions/lib/legacy-app.js');
 
 const SECRET = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
 const TOKEN = deriveToken(SECRET);
