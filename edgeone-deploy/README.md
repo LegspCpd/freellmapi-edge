@@ -137,6 +137,17 @@ node edgeone-deploy/build/embed-sql-wasm.js
 - **真密钥照样能激活**：`POST /api/premium/key` 原样转发给原版后端，由它去上游 license 服务校验、存库；`DELETE` 同理。激活成功后 `/api/premium` 返回的就是上游的真实授权（plan、到期时间、账单门户 URL、live 目录档位都跟着来），目录同步也会切成 live feed。
 - 前端去掉了付费入口：账户菜单里的"升级"项、"前往定价"外链、upsell 卡片、账单门户按钮全部移除；保留"输入已有密钥激活 / 移除密钥"——那是连正版服务器的通道，不是购买入口。
 
+## 排障：请求失败时先看这三件事
+
+1. **有没有 provider key**。没有 key 时 `/v1/chat/completions` 一定是 `503 no_providers_configured`；`/api/keys` 是空数组就是这种情况。
+2. **这个域名在你的运行环境里解析得到吗**。函数出网正常（实测 openrouter / groq / cerebras / gemini / mistral / together / hyperbolic / sambanova / nvidia / huggingface / cloudflare / siliconflow / 智谱 / 千帆 / pollinations / aihorde / requesty / opencode-zen / puter 都能连），但个别域名在境内出口解析不了——例如 `models.inference.ai.azure.com`（GitHub Models）会返回 `Could not reach … could not resolve`。要验任意域名，登录后用「自建端点 → 发现模型」这条接口：
+
+   ```bash
+   curl -s -X POST https://<域名>/api/keys/custom/discover-models      -H "Authorization: Bearer <会话JWT>" -H 'Content-Type: application/json'      -d '{"baseUrl":"https://api.groq.com/openai/v1","apiKey":"probe-invalid"}'
+   ```
+   200 / 401 / 403 / 429 都说明域名可达（401 只是 key 不对）；`Could not reach` 才是网络层问题。
+3. **自动切换需要多个可用 provider**。`model: "auto"` 的候选来自目录里"当前有 key 的 platform"，失败会按 attempt trail 换下一个；只有一个 provider 时没有第二跳可换。一次失败还会把该 key 放进约 1 分钟的冷却，期间返回 `429 … comes back in about 1 minute`。想看/改切换顺序：`GET /api/fallback` 是整条链，`PUT /api/fallback` 传数组（每项 `{ modelDbId, priority, enabled }`）即可重排。
+
 ## 已知限制
 
 - **备份是实例本地的**：`POST /api/backups` 把 dump 写到函数容器的临时目录（`os.tmpdir()`），同一个实例里能建、能列、能下载，但实例回收后就没了。真正的持久化是数据库快照那条路（Blob / Neon），不是备份文件。
