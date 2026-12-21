@@ -148,6 +148,31 @@ node edgeone-deploy/build/embed-sql-wasm.js
    200 / 401 / 403 / 429 都说明域名可达（401 只是 key 不对）；`Could not reach` 才是网络层问题。
 3. **自动切换需要多个可用 provider**。`model: "auto"` 的候选来自目录里"当前有 key 的 platform"，失败会按 attempt trail 换下一个；只有一个 provider 时没有第二跳可换。一次失败还会把该 key 放进约 1 分钟的冷却，期间返回 `429 … comes back in about 1 minute`。想看/改切换顺序：`GET /api/fallback` 是整条链，`PUT /api/fallback` 传数组（每项 `{ modelDbId, priority, enabled }`）即可重排。
 
+## 跟着上游更新（推荐流程）
+
+这个端口刻意**不改官方逻辑**：`server/src` 原封不动打包进函数，仪表盘就是官方 `client` 的构建产物。所以"更新边缘"= 先更新官方源码，再重新打包：
+
+```bash
+# 只看落后多少（不会动工作区）
+node scripts/sync-upstream.mjs --check
+
+# 拉取 + 合并上游 main，然后重装依赖、重编译仪表盘、重新生成函数 bundle
+node scripts/sync-upstream.mjs
+
+# 只合并，不重新打包
+node scripts/sync-upstream.mjs --no-build
+```
+
+脚本会核对工作区是否干净（不干净就拒绝合并）、合并冲突时停下让你处理、合并后自动 `npm ci` + 构建 `client` + 跑 `edgeone-deploy/build/build.js`，最后提示你提交哪些产物。配套的回归命令：
+
+```bash
+cd edgeone-deploy && node --experimental-test-module-mocks --test test/*.test.mjs   # 61 个边缘用例
+cd server && npm test                                                               # 官方服务端完整套件
+cd client && npm test                                                               # 官方前端 649 个用例
+```
+
+关于 `desktop/`、`docker/`、`cli/`、`examples/`、多语言 README 这些**在 EdgeOne 上跑不到的东西**：留在仓库里是为了让上游合并没有冲突，但它们**不会进部署产物**（面板只上传 `edgeone-deploy/.deploy` 的静态资源和 `cloud-functions/` 的函数）。真要精简仓库，删掉它们也可以，代价是以后每次同步上游都会在这些路径上产生删除/冲突，需要手工丢弃。
+
 ## 已知限制
 
 - **备份是实例本地的**：`POST /api/backups` 把 dump 写到函数容器的临时目录（`os.tmpdir()`），同一个实例里能建、能列、能下载，但实例回收后就没了。真正的持久化是数据库快照那条路（Blob / Neon），不是备份文件。
