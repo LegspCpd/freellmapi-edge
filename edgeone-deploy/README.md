@@ -129,6 +129,14 @@ node edgeone-deploy/build/embed-sqljs-entry.js
 node edgeone-deploy/build/embed-sql-wasm.js
 ```
 
+## 高级版：全部解锁，没有付费入口
+
+上游的 Premium 是"付费换更快的模型目录档位"（live feed vs 每月快照），所有真正的功能本身不需要授权。这个部署把它做成：
+
+- 网关接管 `/api/premium`：恒定返回 **lifetime、valid** 的授权状态，目录档位仍用真实数据；`POST/DELETE /api/premium/key` 变成幂等成功（多余的激活请求不会报错，也不会把部署锁回去）。
+- 前端删掉了所有付费入口：账户菜单里的"升级"项、Premium 页的 license 输入框 / 管理订阅 / "前往定价"外链 / upsell 卡片全部移除，页面只剩"目录档位 + 已解锁"两块。
+- 模型目录同步（`/api/premium/sync`）照旧走公开目录服务，档位取决于服务给的那一档；不涉及任何授权校验。
+
 ## 已知限制
 
 - **备份是实例本地的**：`POST /api/backups` 把 dump 写到函数容器的临时目录（`os.tmpdir()`），同一个实例里能建、能列、能下载，但实例回收后就没了。真正的持久化是数据库快照那条路（Blob / Neon），不是备份文件。

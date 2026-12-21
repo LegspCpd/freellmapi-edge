@@ -357,3 +357,27 @@ test('/api/logs and /api/analytics/summary are served by the original', async ()
   assert.equal(summary.status, 200);
   assert.equal(typeof summary.json.totalRequests, 'number');
 });
+
+// ------------------------------------------------------------ premium
+
+test('premium reports a permanent unpaid entitlement and offers no key flow', async () => {
+  const r = await call('GET', '/api/premium');
+  assert.equal(r.status, 200);
+  assert.equal(r.json.hasKey, true);
+  assert.equal(r.json.license.valid, true);
+  assert.equal(r.json.license.plan, 'lifetime');
+  assert.equal(r.json.siteUrl, '', 'no purchase or billing portal to link to');
+  // The catalog state is still the ported app's own.
+  assert.ok(r.json.catalog && typeof r.json.catalog === 'object');
+
+  // Activating a key is a no-op rather than an error, and removing one cannot
+  // lock the deployment.
+  const activate = await call('POST', '/api/premium/key', { body: { key: 'fla_whatever' } });
+  assert.equal(activate.status, 200);
+  assert.equal(activate.json.unlocked, true);
+  const remove = await call('DELETE', '/api/premium/key');
+  assert.equal(remove.status, 200);
+
+  const still = await call('GET', '/api/premium');
+  assert.equal(still.json.license.valid, true);
+});

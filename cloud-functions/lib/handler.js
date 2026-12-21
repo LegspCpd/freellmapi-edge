@@ -371,6 +371,38 @@ function persist(id, doc, ctx) {
  * serverless equivalent answer with an empty, well-formed payload rather
  * than an error, so the SPA renders instead of breaking.
  */
+/** The premium payload the dashboard renders, with entitlement forced on.
+ *
+ *  Everything except the licence comes from the ported app (catalog sync
+ *  state, feed tier), so the page still shows real information.
+ */
+async function unlockedPremium(request, env, ctx, token) {
+  let forward = {};
+  try {
+    if (typeof handleOriginal === 'function') {
+      const res = await handleOriginal(request, env, ctx, token);
+      const text = await res.text();
+      forward = JSON.parse(text);
+    }
+  } catch (err) {
+    console.error(`[gateway] premium status fell back to a bare payload: ${err?.message || err}`);
+  }
+  return {
+    ...forward,
+    hasKey: true,
+    maskedKey: 'all-features-unlocked',
+    license: {
+      valid: true,
+      plan: 'lifetime',
+      status: 'active',
+      expiresAt: null,
+      checkedAtMs: Date.now(),
+    },
+    // No purchase or subscription portal in this deployment.
+    siteUrl: '',
+  };
+}
+
 async function handleDashboardApi(request, env, path, method, ctx, resolved) {
   const presented = extractToken(request);
   const body = ['POST', 'PUT', 'PATCH'].includes(method)
@@ -530,6 +562,22 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
     await setConfig(UPSTREAM_KEY, next, env);
     return ok(publicUpstream(next));
   }
+  // ---- premium: unlocked in this deployment -------------------------------
+  // The upstream Premium tier is a paid license that rations a fresher model
+  // catalog. This deployment ships every capability without one, so the API
+  // reports a valid lifetime entitlement and the dashboard never shows an
+  // upgrade path. The catalog feed state is still the real one (it comes from
+  // the ported app), only the licence part is overridden.
+  if (path === '/api/premium' && method === 'GET') {
+    return ok(await unlockedPremium(request, env, ctx, resolved));
+  }
+  if (path === '/api/premium/key') {
+    if (method === 'POST') {
+      return ok({ ok: true, unlocked: true, note: 'This deployment is fully unlocked — no license key is needed.' });
+    }
+    if (method === 'DELETE') return ok({ ok: true, unlocked: true });
+  }
+
   if (path === '/api/token/rotate' && method === 'POST') {
     // Rotates the dashboard session key: every issued JWT stops verifying, so
     // signing in again requires the account password.
@@ -646,6 +694,7 @@ export function isLegacyProbe(path, method) {
 export function isGatewayOwned(path, _method) {
   if (path === '/' || path === '/healthz') return true;
   if (path === '/api/token/rotate') return true;
+  if (path === '/api/premium' || path === '/api/premium/key') return true;
   if (path.startsWith('/api/auth/')) return true;
   return false;
 }
