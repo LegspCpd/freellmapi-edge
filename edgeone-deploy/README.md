@@ -171,7 +171,11 @@ cd server && npm test                                                           
 cd client && npm test                                                               # 官方前端 649 个用例
 ```
 
-关于 `desktop/`、`docker/`、`cli/`、`examples/`、多语言 README 这些**在 EdgeOne 上跑不到的东西**：留在仓库里是为了让上游合并没有冲突，但它们**不会进部署产物**（面板只上传 `edgeone-deploy/.deploy` 的静态资源和 `cloud-functions/` 的函数）。真要精简仓库，删掉它们也可以，代价是以后每次同步上游都会在这些路径上产生删除/冲突，需要手工丢弃。
+官方代码里**在 EdgeOne 上跑不起来的部分已经从这个 fork 删掉**：`desktop/`（Electron 应用）、`docker/`、`Dockerfile`、`docker-compose.yml`、`docker-entrypoint.sh`、`examples/`，以及只为它们服务的 `desktop-*` / `test:docker` 脚本和三个 GitHub workflow（desktop-release、docker、msstore-catchup）。
+
+保留的是部署真正需要的：`server/src`（原样打包进函数）、`client/src`（官方仪表盘）、`shared/`、`cli/`（本地 CLI，可连这个部署）、`docs/` 与 README。
+
+注意：以后 `node scripts/sync-upstream.mjs` 合并上游时，上游会把这些被删掉的路径**重新带回来**，需要按提示丢弃（`git checkout --ours` / `git rm -r`）。这是主动精简与"零冲突跟随上游"之间的取舍。
 
 ## 已知限制
 
