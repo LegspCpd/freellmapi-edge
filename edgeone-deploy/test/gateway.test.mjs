@@ -360,24 +360,24 @@ test('/api/logs and /api/analytics/summary are served by the original', async ()
 
 // ------------------------------------------------------------ premium
 
-test('premium reports a permanent unpaid entitlement and offers no key flow', async () => {
+test('premium is unlocked by default and still honours a real license', async () => {
   const r = await call('GET', '/api/premium');
   assert.equal(r.status, 200);
-  assert.equal(r.json.hasKey, true);
-  assert.equal(r.json.license.valid, true);
+  assert.equal(r.json.license.valid, true, 'unlocked with no license at all');
   assert.equal(r.json.license.plan, 'lifetime');
-  assert.equal(r.json.siteUrl, '', 'no purchase or billing portal to link to');
+  assert.equal(r.json.hasKey, false, 'no synthetic key pretends to exist');
+  assert.equal(r.json.siteUrl, '', 'nothing to buy or manage');
   // The catalog state is still the ported app's own.
   assert.ok(r.json.catalog && typeof r.json.catalog === 'object');
+});
 
-  // Activating a key is a no-op rather than an error, and removing one cannot
-  // lock the deployment.
-  const activate = await call('POST', '/api/premium/key', { body: { key: 'fla_whatever' } });
-  assert.equal(activate.status, 200);
-  assert.equal(activate.json.unlocked, true);
-  const remove = await call('DELETE', '/api/premium/key');
-  assert.equal(remove.status, 200);
-
-  const still = await call('GET', '/api/premium');
-  assert.equal(still.json.license.valid, true);
+test('activating a license goes to the ported app, which calls the license service', async () => {
+  // A made-up key must come back as the license service's own rejection (or as
+  // "service unreachable" on an offline machine) — either way it proves the
+  // gateway forwards activation and the app validates it upstream, instead of
+  // answering with a canned success.
+  const r = await call('POST', '/api/premium/key', { body: { key: 'fla_0123456789abcdef0123456789abcdef' } });
+  assert.notEqual(r.status, 200, 'an invalid key is not accepted');
+  const detail = JSON.stringify(r.json);
+  assert.match(detail, /not recognized|license service/i, detail.slice(0, 160));
 });

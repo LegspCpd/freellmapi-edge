@@ -133,9 +133,9 @@ node edgeone-deploy/build/embed-sql-wasm.js
 
 上游的 Premium 是"付费换更快的模型目录档位"（live feed vs 每月快照），所有真正的功能本身不需要授权。这个部署把它做成：
 
-- 网关接管 `/api/premium`：恒定返回 **lifetime、valid** 的授权状态，目录档位仍用真实数据；`POST/DELETE /api/premium/key` 变成幂等成功（多余的激活请求不会报错，也不会把部署锁回去）。
-- 前端删掉了所有付费入口：账户菜单里的"升级"项、Premium 页的 license 输入框 / 管理订阅 / "前往定价"外链 / upsell 卡片全部移除，页面只剩"目录档位 + 已解锁"两块。
-- 模型目录同步（`/api/premium/sync`）照旧走公开目录服务，档位取决于服务给的那一档；不涉及任何授权校验。
+- 没有 license 时 `/api/premium` 返回**合成的 lifetime 授权**（`hasKey: false`），功能全开、界面显示"已解锁"，不会有任何升级提示。
+- **真密钥照样能激活**：`POST /api/premium/key` 原样转发给原版后端，由它去上游 license 服务校验、存库；`DELETE` 同理。激活成功后 `/api/premium` 返回的就是上游的真实授权（plan、到期时间、账单门户 URL、live 目录档位都跟着来），目录同步也会切成 live feed。
+- 前端去掉了付费入口：账户菜单里的"升级"项、"前往定价"外链、upsell 卡片、账单门户按钮全部移除；保留"输入已有密钥激活 / 移除密钥"——那是连正版服务器的通道，不是购买入口。
 
 ## 已知限制
 

@@ -371,26 +371,33 @@ function persist(id, doc, ctx) {
  * serverless equivalent answer with an empty, well-formed payload rather
  * than an error, so the SPA renders instead of breaking.
  */
-/** The premium payload the dashboard renders, with entitlement forced on.
+/** The premium payload the dashboard renders.
  *
- *  Everything except the licence comes from the ported app (catalog sync
- *  state, feed tier), so the page still shows real information.
+ *  A license the app actually activated is returned untouched: it carries the
+ *  real plan, expiry, catalog tier and billing-portal URL, and it is what makes
+ *  the live feed work. With no (or an expired) license the deployment is still
+ *  fully unlocked, so a synthetic lifetime entitlement is reported instead of
+ *  an inactive one — the page shows "unlocked" and no upgrade prompt.
+ *
+ *  Everything else in the payload (catalog sync state) always comes from the
+ *  ported app, so the page shows real information either way.
  */
-async function unlockedPremium(request, env, ctx, token) {
+async function premiumStatus(request, env, ctx, token) {
   let forward = {};
   try {
     if (typeof handleOriginal === 'function') {
       const res = await handleOriginal(request, env, ctx, token);
-      const text = await res.text();
-      forward = JSON.parse(text);
+      forward = JSON.parse(await res.text());
     }
   } catch (err) {
     console.error(`[gateway] premium status fell back to a bare payload: ${err?.message || err}`);
   }
+  const real = forward.license;
+  if (forward.hasKey === true && real && real.valid === true) return forward;
   return {
     ...forward,
-    hasKey: true,
-    maskedKey: 'all-features-unlocked',
+    hasKey: false,
+    maskedKey: null,
     license: {
       valid: true,
       plan: 'lifetime',
@@ -398,7 +405,7 @@ async function unlockedPremium(request, env, ctx, token) {
       expiresAt: null,
       checkedAtMs: Date.now(),
     },
-    // No purchase or subscription portal in this deployment.
+    // Nothing to buy or manage here; a real license (above) brings its own.
     siteUrl: '',
   };
 }
@@ -562,20 +569,16 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
     await setConfig(UPSTREAM_KEY, next, env);
     return ok(publicUpstream(next));
   }
-  // ---- premium: unlocked in this deployment -------------------------------
-  // The upstream Premium tier is a paid license that rations a fresher model
-  // catalog. This deployment ships every capability without one, so the API
-  // reports a valid lifetime entitlement and the dashboard never shows an
-  // upgrade path. The catalog feed state is still the real one (it comes from
-  // the ported app), only the licence part is overridden.
+  // ---- premium -------------------------------------------------------
+  // Everything the product can do is unlocked whether or not a license exists,
+  // so this deployment never shows a paywall. A real license is still welcome:
+  // /api/premium/key forwards to the ported app, which validates it against the
+  // upstream license service and stores it — after which the catalog sync
+  // switches to the live tier and this reports that licence verbatim (plan,
+  // expiry, billing portal and all). Without one, GET answers with a synthetic
+  // lifetime entitlement so the dashboard reads "unlocked".
   if (path === '/api/premium' && method === 'GET') {
-    return ok(await unlockedPremium(request, env, ctx, resolved));
-  }
-  if (path === '/api/premium/key') {
-    if (method === 'POST') {
-      return ok({ ok: true, unlocked: true, note: 'This deployment is fully unlocked — no license key is needed.' });
-    }
-    if (method === 'DELETE') return ok({ ok: true, unlocked: true });
+    return ok(await premiumStatus(request, env, ctx, resolved));
   }
 
   if (path === '/api/token/rotate' && method === 'POST') {
@@ -591,12 +594,11 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
   const EMPTY_LISTS = [
     '/api/conversations', '/api/media', '/api/embeddings', '/api/media/custom',
     '/api/embeddings/custom', '/api/client-profiles', '/api/backups', '/api/backups/tables',
-    '/api/search/engines', '/api/decisions/models', '/api/premium', '/api/cache/stats',
+    '/api/search/engines', '/api/decisions/models', '/api/cache/stats',
     '/api/compression/stats', '/api/media/usage', '/api/embeddings/usage',
     '/api/search/status', '/api/update/release', '/api/settings/url-tokens',
   ];
   if (EMPTY_LISTS.includes(path)) {
-    if (path === '/api/premium') return ok({ active: false, tier: 'free' });
     if (path === '/api/search/status') return ok({ configured: false });
     if (path === '/api/settings/url-tokens') return ok([]);
     if (path === '/api/backups/tables') return ok({ tables: [] });
@@ -694,7 +696,7 @@ export function isLegacyProbe(path, method) {
 export function isGatewayOwned(path, _method) {
   if (path === '/' || path === '/healthz') return true;
   if (path === '/api/token/rotate') return true;
-  if (path === '/api/premium' || path === '/api/premium/key') return true;
+  if (path === '/api/premium') return true;
   if (path.startsWith('/api/auth/')) return true;
   return false;
 }
