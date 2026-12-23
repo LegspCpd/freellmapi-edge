@@ -105,3 +105,24 @@ test('a failing primary fails over to the next backend in the chain', async () =
   assert.equal(probe.backend, 'kv');
   assert.ok(probe.down.includes('neon'));
 });
+
+test('the database image never moves between backends during failover', async () => {
+  const kv = fakeKv();
+  // Neon is dead from the start: the snapshot is served by KV and must keep
+  // being written to KV, never to a different store.
+  const env = { DATABASE_URL: 'postgresql://user:pass@127.0.0.1:1/none', KV: kv };
+  await store.configureStorage(env);
+
+  await store.setConfig('db/snapshot:v1', { b64: 'newer', rev: 5 }, env);  // first write: no pin yet
+  const read = await store.getConfig('db/snapshot:v1', env);
+  assert.deepEqual(read, { b64: 'newer', rev: 5 });
+
+  // A second write after the read must land in the same backend the read came
+  // from (KV), even if the chain would now prefer something else.
+  await store.setConfig('db/snapshot:v1', { b64: 'newer', rev: 6 }, env);
+  const probe = await store.probeStorage(env);
+  const pinnedSnapshot = probe.pinned.find((p) => p.key === 'freellm-config:db/snapshot:v1');
+  assert.ok(pinnedSnapshot, 'snapshot is pinned after its first read');
+  assert.equal(pinnedSnapshot.backend, 'kv');
+  assert.equal((await store.getConfig('db/snapshot:v1', env)).rev, 6);
+});

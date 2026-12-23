@@ -93,6 +93,11 @@ export function storageBackend() {
   return candidates()[0];
 }
 
+/** Keys currently pinned to the backend they were read from. */
+export function pinnedKeys() {
+  return [...pinnedBackend.entries()].map(([key, backend]) => ({ key, backend }));
+}
+
 /** Every backend that is configured or bound, regardless of health. */
 export function storageChain() {
   const chain = [];
@@ -113,13 +118,41 @@ function implFor(backend, ns) {
   return stores.get(cacheKey);
 }
 
-/** One store for one namespace, with failover across the chain. */
+/**
+ * One store for one namespace, with failover across the chain.
+ *
+ * A key that was READ from a backend stays pinned to that backend for writes:
+ * failover must never move the database image between stores, or an older copy
+ * served by a backup during an outage would be written back over the primary's
+ * newer state the moment the primary recovered.
+ */
+const pinnedBackend = new Map(); // `${ns}:${key}` -> backend
+
+function pinnedKey(ns, key) { return `${ns}:${key}`; }
+
 function store(ns) {
+  const runOnce = async (backend, method, args) => implFor(backend, ns)[method](...args);
+
   const run = async (method, args) => {
+    const key = args[0];
+    const pin = typeof key === 'string' ? pinnedBackend.get(pinnedKey(ns, key)) : undefined;
+    if (pin) {
+      // Pinned writes/reads go to exactly one backend; a failure is reported
+      // so the caller can retry later instead of splitting the data.
+      const value = await runOnce(pin, method, args);
+      downUntil[pin] = 0;
+      return value;
+    }
     let lastErr;
     for (const backend of candidates()) {
       try {
-        return await implFor(backend, ns)[method](...args);
+        const value = await runOnce(backend, method, args);
+        // Pin only a read that actually found something: a null answer from
+        // one backend must not stop another from serving the key later.
+        if (method === 'get' && typeof key === 'string' && value !== null && value !== undefined) {
+          pinnedBackend.set(pinnedKey(ns, key), backend);
+        }
+        return value;
       } catch (err) {
         downUntil[backend] = Date.now() + DOWN_MS;
         lastErr = err;
@@ -128,6 +161,7 @@ function store(ns) {
     }
     throw lastErr;
   };
+
   return {
     get: (...a) => run('get', a),
     set: (...a) => run('set', a),
@@ -142,7 +176,7 @@ function store(ns) {
  *  picked up. */
 export function _resetStores() {
   stores.clear(); activeDbUrl = ''; kvProbeDone = false; kvBinding = null; kvReady = null; kvChecked = false; kvDetail = null;
-  downUntil.neon = 0; downUntil.kv = 0; downUntil.blob = 0;
+  downUntil.neon = 0; downUntil.kv = 0; downUntil.blob = 0; pinnedBackend.clear();
 }
 
 // ---------------------------------------------------------------- KV cache
@@ -313,6 +347,7 @@ export async function probeStorage(env) {
     backend: storageBackend(),
     chain: storageChain(),
     down: Object.entries(downUntil).filter(([, until]) => until > Date.now()).map(([name]) => name),
+    pinned: pinnedKeys().slice(0, 10),
     blob: 'unknown',
     kv: kvStatus(env),
     kvProbe: kvDetail,

@@ -238,6 +238,12 @@ async function boot(env) {
   applyEnv(env, encryptionKey);
 
   // Hydrate first so a fresh isolate does not re-run 64 migrations.
+  //
+  // A read that FAILS must not be mistaken for "no saved image": booting a
+  // fresh database on top of an unreadable one would migrate from scratch and
+  // then flush that empty schema back over the operator's data. Only a null
+  // answer means "this deployment has never been written"; a thrown error is
+  // surfaced so the request fails instead of destroying state.
   let image = null;
   let savedRev = 0;
   const snap = await getConfig(snapshotKey(), env);
@@ -317,6 +323,15 @@ async function flush(env) {
   const next = baseRev + 1;
   try {
     const current = await getConfig(snapshotKey(), env);
+    // A fresh boot (baseRev 0) that finds an existing image must NOT write over
+    // it: that image is the operator's data, and ours is a blank schema built
+    // during an outage. This is the difference between a lost plate and a
+    // wiped one — refuse, keep the loaded state in memory, and let the store
+    // recover.
+    if (baseRev === 0 && current && Number(current.rev) > 0) {
+      console.error(`[legacy] refusing to overwrite snapshot rev ${current.rev} with a freshly booted database; not persisting this request's state`);
+      return false;
+    }
     if (current && Number(current.rev) > baseRev) {
       // Another isolate persisted since we hydrated. Overwriting now would
       // drop its writes, so count it and still write (single-operator tool:
