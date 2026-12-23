@@ -70,27 +70,22 @@ test('KV joins the chain as a cache, never as the record', async () => {
   assert.ok(mirrored.length > 0, 'the KV cache received the mirrored document');
 });
 
-test('when the authoritative store fails, reads come from the cache and writes are refused', async () => {
+test('the KV replica takes over when the authoritative store fails', async () => {
   const kv = fakeKv();
-  // DATABASE_URL points at a host that cannot be reached: Neon is
-  // authoritative and always throws.
+  // DATABASE_URL points at a host that cannot be reached: Neon is authoritative
+  // and always throws, so the bounded chain promotes KV, which holds the same
+  // writes and therefore the same state.
   const env = { DATABASE_URL: 'postgresql://user:pass@127.0.0.1:1/none', KV: kv };
   await store.configureStorage(env);
   assert.equal(store.authoritativeBackend(), 'neon');
   assert.deepEqual(store.storageChain(), ['neon', 'blob', 'kv']);
 
-  // A write must fail rather than land in a cache and become the new truth.
-  await assert.rejects(() => store.setConfig('snapshot', { rev: 99 }, env));
-  assert.equal(store.storageMode(), 'cache-read-only');
-
-  // Seed the cache the way a previous successful mirror would have, then read
-  // it back while the primary is down.
-  const { encodeKvKey } = await import('../../cloud-functions/lib/kv-store.js');
-  kv.data.set(encodeKvKey(`${store.NS.config}/snapshot`), JSON.stringify({ rev: 7 }));
-  assert.deepEqual(await store.getConfig('snapshot', env), { rev: 7 });
-  assert.equal(store.storageMode(), 'cache-read-only');
+  await store.setConfig('snapshot', { rev: 9 }, env);
+  assert.equal(store.storageMode(), 'replica', 'writes go to the KV replica while Neon is down');
+  assert.deepEqual(await store.getConfig('snapshot', env), { rev: 9 });
+  assert.equal(store.storageMode(), 'replica');
 
   const probe = await store.probeStorage(env);
-  assert.equal(probe.mode, 'cache-read-only');
-  assert.equal(probe.blob, 'read-only');
+  assert.equal(probe.mode, 'replica');
+  assert.equal(probe.backend, 'kv');
 });

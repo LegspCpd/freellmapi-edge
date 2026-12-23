@@ -342,14 +342,10 @@ test('configureStorage: DATABASE_URL switches store.js to Neon and back to Blob'
   assert.equal(storageBackend(), 'blob');
   assert.equal(authoritativeBackend(), 'blob');
   assert.deepEqual(await getRow(NS.config, 'blob-row'), { backend: 'blob' });
-  // Blob was Neon's cache while DATABASE_URL was set, so the mirrored copy of
-  // the Neon row is expected to be here now that Blob is authoritative again.
-  assert.deepEqual(await getRow(NS.config, 'neon-row'), { backend: 'neon' });
-  // Both rows are visible now: Blob holds its own row plus the mirrored copy of
-  // the Neon row it cached while Neon was authoritative.
-  const listed = await listRows(NS.config);
-  const kinds = listed.map((r) => r.backend).sort();
-  assert.deepEqual(kinds, ['blob', 'neon']);
+  // The replica is KV, not Blob: Neon's writes are not copied into Blob, so
+  // its rows stay invisible once Blob is authoritative again.
+  assert.deepEqual(await getRow(NS.config, 'neon-row'), null);
+  assert.deepEqual(await listRows(NS.config), [{ backend: 'blob' }]);
 });
 
 test('configureStorage: changing DATABASE_URL drops cached stores for the old database', async () => {

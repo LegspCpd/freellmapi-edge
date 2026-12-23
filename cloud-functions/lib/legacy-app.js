@@ -43,7 +43,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDb } from './sqlite.js';
 import { handleViaExpress } from './express-bridge.js';
-import { getConfig, setConfig, storageBackend } from './store.js';
+import { getConfig, setConfig, storageBackend, authoritativeBackend, readFromBackend } from './store.js';
 import { loginPassword } from './auth.js';
 
 const SNAPSHOT_KEY = 'db/snapshot';
@@ -59,6 +59,10 @@ let rev = 0;
 let baseRev = 0;      // rev of the image we last persisted
 let lostUpdates = 0;  // detected lost-update count (never silent)
 let provisionedToken = null;
+/** True when this isolate hydrated from a replica because the authoritative
+ *  store was unreachable: writes then stay on the replica until the primary is
+ *  proven to hold nothing newer. */
+let primarySuspect = false;
 
 function snapshotKey() { return `${SNAPSHOT_KEY}:v${SCHEMA_VERSION}`; }
 
@@ -252,6 +256,11 @@ async function boot(env) {
     savedRev = Number(snap.rev) || 0;
   }
 
+  // If the image came from a replica (the authoritative store was failing),
+  // remember it: flushing that state back to the primary could overwrite data
+  // the primary still holds, so the writer reconciles first.
+  primarySuspect = storageBackend() !== authoritativeBackend();
+
   const db = await openDb(image ? new Uint8Array(image) : undefined);
   rev = savedRev;
   baseRev = savedRev;
@@ -322,6 +331,19 @@ async function flush(env) {
   const bytes = runtime.db.export();
   const next = baseRev + 1;
   try {
+    // Before writing back to a primary we could not read at boot, ask it
+    // directly: if it is back AND holds something newer than what we loaded,
+    // our state is the stale one — refuse rather than clobber.
+    if (primarySuspect) {
+      try {
+        const authoritative = await readFromBackend(authoritativeBackend(), 'freellm-config', snapshotKey());
+        if (authoritative && Number(authoritative.rev) > baseRev) {
+          console.error(`[legacy] ${authoritativeBackend()} recovered with snapshot rev ${authoritative.rev} (we hold ${baseRev}); not overwriting it`);
+          return false;
+        }
+        primarySuspect = false;
+      } catch { /* still down: the write below lands on the replica */ }
+    }
     const current = await getConfig(snapshotKey(), env);
     // A fresh boot (baseRev 0) that finds an existing image must NOT write over
     // it: that image is the operator's data, and ours is a blank schema built

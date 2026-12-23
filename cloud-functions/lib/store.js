@@ -16,20 +16,20 @@
  *   freellm-sessions    → dashboard sessions
  *   freellm-users       → dashboard users
  *
- * One store is AUTHORITATIVE, the others are CACHES of it:
+ * One store is AUTHORITATIVE, one is a REPLICA, the rest are read caches:
  *
- *   DATABASE_URL set  → Neon is authoritative; Blob and KV cache the data.
- *   no DATABASE_URL   → Blob is authoritative; KV caches it.
+ *   DATABASE_URL set  → Neon is authoritative, KV is its replica, Blob caches.
+ *   no DATABASE_URL   → Blob is authoritative, KV is its replica.
  *
- * Writes go to the authoritative store only, and are mirrored into the caches
- * best-effort afterwards. A cache is read ONLY when the authoritative store
- * throws (Neon out of quota answering 402, say), and in that state the
- * deployment serves reads from the cache and REFUSES writes until the primary
- * answers again. That asymmetry is deliberate: letting a cache accept writes is
- * what once rolled the whole database back to an older copy.
+ * Writes go to the authoritative store first and are then written to the
+ * replica as well, so the replica holds the SAME state rather than an older
+ * copy. When the authoritative store throws (Neon out of quota answers 402,
+ * say), the replica takes over: reads AND writes continue there, and the next
+ * successful write to the primary carries that state back. Only when both are
+ * down does the deployment fall back to read-only cached reads.
  *
- * `/healthz?deep=1` reports the authoritative backend, the chain, and whether
- * it is currently serving its own data or a cached copy (`mode`).
+ * `/healthz?deep=1` reports the authoritative backend, the mode
+ * (`primary`, `replica` or `cache-read-only`) and the KV probe's diagnosis.
  */
 
 import { getStore } from '@edgeone/pages-blob';
@@ -54,9 +54,8 @@ let kvReady = null;
 let kvChecked = false;
 let kvDetail = null;
 
-/** True once the authoritative store threw: reads are served from the caches
- *  and writes are refused until it answers again. */
-let cacheReadOnly = false;
+/** 'primary' | 'replica' | 'cache-read-only' — what is serving right now. */
+let mode = 'primary';
 /** Keys currently served from a cache rather than the primary (diagnostics). */
 const cacheServed = new Set();
 
@@ -68,7 +67,7 @@ export async function configureStorage(env, context) {
   if (url !== activeDbUrl) {
     activeDbUrl = url;
     stores.clear();
-    cacheReadOnly = false;
+    mode = 'primary';
     cacheServed.clear();
   }
   if (!kvChecked) {
@@ -92,15 +91,17 @@ export function storageChain() {
   return chain;
 }
 
-/** The backend serving right now: the primary, or a cache while it is down. */
+/** The backend serving right now: the authoritative store, the replica while
+ *  it is unavailable, or a cache in the read-only fallback. */
 export function storageBackend() {
-  if (!cacheReadOnly) return authoritativeBackend();
-  return cacheServed.size > 0 ? [...cacheServed.values()][0] : (storageChain()[1] || 'blob');
+  if (mode === 'primary') return authoritativeBackend();
+  if (mode === 'replica' && kvReady) return 'kv';
+  return storageChain()[1] || 'blob';
 }
 
-/** 'primary' or 'cache-read-only'. */
+/** 'primary', 'replica' or 'cache-read-only'. */
 export function storageMode() {
-  return cacheReadOnly ? 'cache-read-only' : 'primary';
+  return mode;
 }
 
 /** Keys currently answered from a cache instead of the primary. */
@@ -108,11 +109,12 @@ export function pinnedKeys() {
   return [...cacheServed].map((key) => ({ key, backend: 'cache' }));
 }
 
+/** Read-only caches, tried after the authoritative store and the replica. */
 function cacheBackends() {
   const auth = authoritativeBackend();
   const caches = [];
   if (auth !== 'blob') caches.push('blob');
-  if (kvReady) caches.push('kv');
+  if (kvReady && auth !== 'kv') caches.push('kv');
   return caches;
 }
 
@@ -127,60 +129,81 @@ function implFor(backend, ns) {
   return stores.get(cacheKey);
 }
 
-/** Copy a successful write into the caches. Best effort by design: a cache is
- *  an optimisation, never the record. */
-function mirror(ns, method, args) {
-  for (const backend of cacheBackends()) {
-    Promise.resolve()
-      .then(() => implFor(backend, ns)[method](...args))
-      .catch((err) => console.warn(`[store] cache ${backend} could not mirror ${ns}.${method}: ${err && err.message ? err.message : err}`));
+/** Write the same call to a secondary backend. Failures are logged: a replica
+ *  that cannot keep up must not fail the request the primary already served. */
+async function mirror(ns, backend, method, args) {
+  try {
+    await implFor(backend, ns)[method](...args);
+  } catch (err) {
+    console.warn(`[store] replica ${backend} could not mirror ${ns}.${method}: ${err && err.message ? err.message : err}`);
   }
 }
 
-/** One store for one namespace: the authoritative backend for writes, its
- *  caches for reads the primary cannot answer. */
+/** One store for one namespace: authoritative first, replica next, caches the
+ *  last resort for reads. */
 function store(ns) {
-  const primary = () => implFor(authoritativeBackend(), ns);
+  const auth = () => authoritativeBackend();
+  const replica = () => (kvReady ? 'kv' : null);
+  const readCaches = () => cacheBackends();
 
   const read = async (method, args) => {
     const key = args[0];
+    const note = (backend) => {
+      mode = backend === auth() ? 'primary' : backend === replica() ? 'replica' : 'cache-read-only';
+      if (typeof key === 'string') {
+        if (backend === auth()) cacheServed.delete(`${ns}:${key}`);
+        else cacheServed.add(`${ns}:${key}`);
+      }
+    };
     try {
-      const value = await primary()[method](...args);
-      cacheReadOnly = false;
-      if (typeof key === 'string') cacheServed.delete(`${ns}:${key}`);
+      const value = await implFor(auth(), ns)[method](...args);
+      note(auth());
       return value;
     } catch (err) {
-      cacheReadOnly = true;
-      const failures = [];
-      for (const backend of cacheBackends()) {
+      const rep = replica();
+      if (rep) {
+        try {
+          const value = await implFor(rep, ns)[method](...args);
+          note(rep);
+          console.warn(`[store] ${auth()} unavailable (${err && err.message ? err.message : err}); serving ${ns}.${method} from the ${rep} replica`);
+          return value;
+        } catch (replicaErr) {
+          console.warn(`[store] replica ${rep} also failed on ${ns}.${method}: ${replicaErr && replicaErr.message ? replicaErr.message : replicaErr}`);
+        }
+      }
+      for (const backend of readCaches()) {
         try {
           const cached = await implFor(backend, ns)[method](...args);
           if (cached !== null && cached !== undefined) {
-            if (typeof key === 'string') cacheServed.add(`${ns}:${key}`);
-            console.warn(`[store] ${authoritativeBackend()} unavailable (${err && err.message ? err.message : err}); serving ${ns}.${method} from the ${backend} cache, read-only`);
+            note(backend);
+            console.warn(`[store] serving ${ns}.${method} from the ${backend} cache, read-only`);
             return cached;
           }
-          failures.push(`${backend}=miss`);
-        } catch (cacheErr) {
-          failures.push(`${backend}=${cacheErr && cacheErr.message ? cacheErr.message : cacheErr}`);
-        }
+        } catch { /* try the next cache */ }
       }
-      console.error(`[store] ${authoritativeBackend()} failed on ${ns}.${method} and no cache answered (${failures.join(', ')})`);
+      mode = 'cache-read-only';
       throw err;
     }
   };
 
   const write = async (method, args) => {
-    // Only the authoritative store accepts writes; a failure here switches the
-    // deployment into cache-read-only mode instead of handing the write to a
-    // cache, so a stale copy can never become the new truth.
     try {
-      const value = await primary()[method](...args);
-      cacheReadOnly = false;
-      mirror(ns, method, args);
+      const value = await implFor(auth(), ns)[method](...args);
+      mode = 'primary';
+      const rep = replica();
+      if (rep) await mirror(ns, rep, method, args);
       return value;
     } catch (err) {
-      cacheReadOnly = true;
+      // The primary is down: the replica takes over so the deployment keeps
+      // working, and its state is carried back by the next primary write.
+      const rep = replica();
+      if (rep) {
+        const value = await implFor(rep, ns)[method](...args);
+        mode = 'replica';
+        console.warn(`[store] ${auth()} rejected ${ns}.${method} (${err && err.message ? err.message : err}); wrote to the ${rep} replica instead`);
+        return value;
+      }
+      mode = 'cache-read-only';
       throw err;
     }
   };
@@ -199,7 +222,7 @@ function store(ns) {
  *  picked up. */
 export function _resetStores() {
   stores.clear(); activeDbUrl = ''; kvProbeDone = false; kvBinding = null; kvReady = null; kvChecked = false; kvDetail = null;
-  cacheReadOnly = false; cacheServed.clear();
+  mode = 'primary'; cacheServed.clear();
 }
 
 // ---------------------------------------------------------------- KV cache
@@ -218,6 +241,12 @@ function resolveKv(env) {
   if (env && typeof env === 'object') candidates.push(env.my_kv, env.KV);
   kvBinding = candidates.find((c) => c && typeof c.get === 'function' && typeof c.put === 'function') || null;
   return kvBinding;
+}
+
+/** Read one document from ONE backend, with no failover: used by the writer to
+ *  ask the authoritative store directly whether it is back, and what it holds. */
+export async function readFromBackend(backend, ns, key) {
+  return implFor(backend, ns).get(key, { type: 'json', consistency: 'strong' });
 }
 
 /** Why the KV binding was accepted or rejected (for /healthz?deep=1). */
@@ -380,9 +409,9 @@ export async function probeStorage(env) {
   try {
     const s = store(NS.config);
     const key = `_probe/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    if (cacheReadOnly) {
+    if (mode === 'cache-read-only') {
       report.blob = 'read-only';
-      report.detail = `${authoritativeBackend()} is unreachable; serving the ${storageBackend()} cache read-only`;
+      report.detail = `${authoritativeBackend()} and its replica are both unreachable; serving the ${storageBackend()} cache read-only`;
       return report;
     }
     await s.set(key, 'ok', { cacheControl: null });
