@@ -177,6 +177,24 @@ cd client && npm test                                                           
 
 注意：以后 `node scripts/sync-upstream.mjs` 合并上游时，上游会把这些被删掉的路径**重新带回来**，需要按提示丢弃（`git checkout --ours` / `git rm -r`）。这是主动精简与"零冲突跟随上游"之间的取舍。
 
+## 存储后端（按优先级自动选）
+
+端口把整库存成一份 SQLite 镜像，落在哪由环境决定，**每次请求自动判定、无需配置开关**：
+
+| 顺序 | 条件 | 说明 |
+| --- | --- | --- |
+| 1 | 绑定了 KV 命名空间（变量名 `KV` 或 `my_kv`） | 启动时做一次 write/read/delete 探针，能用就优先用 KV。注意官方文档写明 **KV 目前只在 Edge Functions 提供**，Node 函数里通常取不到绑定——取不到就自动往下走，不会报错 |
+| 2 | `DATABASE_URL` 有值 | Neon / Postgres（serverless）。额度用尽时 Neon 会返回 402，所有写入都会失败 |
+| 3 | 都没有 | **EdgeOne Blob（默认，强一致，免费额度更大）** |
+
+`GET /healthz?deep=1` 会直接告诉你现在是哪个后端、以及当前后端能不能写：
+
+```json
+{"ok":true,"kv":"not-bound","storage":{"backend":"blob","blob":"ok"}}
+```
+
+存储层出问题时的典型特征：`/healthz` 200 但 `storage.detail` 里带上游错误（例如 Neon 的 `exceeded the quota`），登录会 500，因为登录要写会话。遇到这种情况：把 `DATABASE_URL` 清掉回到 Blob，或者换一个还有额度的 Neon 项目。
+
 ## 已知限制
 
 - **备份是实例本地的**：`POST /api/backups` 把 dump 写到函数容器的临时目录（`os.tmpdir()`），同一个实例里能建、能列、能下载，但实例回收后就没了。真正的持久化是数据库快照那条路（Blob / Neon），不是备份文件。

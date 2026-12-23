@@ -16,21 +16,23 @@
  *   freellm-sessions    → dashboard sessions
  *   freellm-users       → dashboard users
  *
- * Why Blob and not KV: the KV docs state KV is currently only usable from
- * Edge Functions (not Node Functions), and the free plan allows 10,000 KV
- * writes per month — far too few for per-request state. Blob gives
- * strong-consistency reads (`consistency: 'strong'`), 25 MB per object and
- * a million simple operations.
+ * Backends, in the order the deployment picks one:
  *
- * KV, when a namespace is bound as `my_kv` (or `KV`), is used as a write-
- * through cache for the config table only. A missing binding is not fatal.
+ *   1. KV   — the EdgeOne KV namespace bound as `KV` (or `my_kv`). Preferred
+ *             when the binding resolves and passes a write/read/delete probe.
+ *             Note the platform documents KV for Edge Functions only, so in a
+ *             Node Function it usually is not there; the probe decides, and a
+ *             missing binding simply falls through.
+ *   2. Neon — `DATABASE_URL` (serverless Postgres).
+ *   3. Blob — the default; strong-consistency reads, 25 MB per object.
  *
- * A Blob failure on a write path is surfaced to the caller — losing a row
- * must be visible, never silently downgraded to memory.
+ * A failure on a write path is surfaced to the caller — losing a row must be
+ * visible, never silently downgraded to memory.
  */
 
 import { getStore } from '@edgeone/pages-blob';
 import { pgStore } from './pg-store.js';
+import { kvStore, bindKv } from './kv-store.js';
 
 export const NS = {
   config: 'freellm-config',
@@ -46,26 +48,36 @@ export const NS = {
 
 const stores = new Map();
 let activeDbUrl = '';
+let kvReady = null;
+let kvChecked = false;
 
-/** Pick the backing store for this request: Neon when DATABASE_URL is set,
- *  otherwise the Blob namespaces. The router calls this once per request. */
-export function configureStorage(env) {
+/** Pick the backing store for this request: KV when its binding works, else
+ *  Neon when DATABASE_URL is set, else the Blob namespaces. The router awaits
+ *  this once per request (the KV probe is cached after the first call). */
+export async function configureStorage(env) {
   const url = env && env.DATABASE_URL ? String(env.DATABASE_URL).trim() : '';
   if (url !== activeDbUrl) {
     activeDbUrl = url;
     stores.clear();
   }
+  if (!kvChecked) {
+    kvChecked = true;
+    kvReady = await bindKv(env);
+  }
 }
 
-/** 'neon' or 'blob'. Reported by /healthz; the connection string is never returned. */
+/** 'kv', 'neon' or 'blob'. Reported by /healthz; no connection string is ever
+ *  returned. */
 export function storageBackend() {
+  if (kvReady) return 'kv';
   return activeDbUrl ? 'neon' : 'blob';
 }
 
 function store(ns) {
   const cacheKey = `${storageBackend()}:${ns}`;
   if (!stores.has(cacheKey)) {
-    stores.set(cacheKey, activeDbUrl ? pgStore(activeDbUrl, ns) : getStore(ns));
+    const impl = kvReady ? kvStore(kvReady, ns) : (activeDbUrl ? pgStore(activeDbUrl, ns) : getStore(ns));
+    stores.set(cacheKey, impl);
   }
   return stores.get(cacheKey);
 }
@@ -73,7 +85,7 @@ function store(ns) {
 /** Test hook: drop cached Store instances, the selected DATABASE_URL and the
  *  KV probe so a swapped backing implementation (or a cleared namespace) is
  *  picked up. */
-export function _resetStores() { stores.clear(); activeDbUrl = ''; kvProbeDone = false; kvBinding = null; }
+export function _resetStores() { stores.clear(); activeDbUrl = ''; kvProbeDone = false; kvBinding = null; kvReady = null; kvChecked = false; }
 
 // ---------------------------------------------------------------- KV cache
 
@@ -94,6 +106,7 @@ function resolveKv(env) {
 }
 
 export function kvStatus(env) {
+  if (kvChecked) return kvReady ? 'bound' : 'not-bound';
   return resolveKv(env) ? 'bound' : 'not-bound';
 }
 
@@ -101,7 +114,7 @@ export function kvStatus(env) {
 
 /** Read a JSON document from the config namespace (strong read). */
 export async function getConfig(key, env) {
-  const kv = resolveKv(env);
+  const kv = storageBackend() === 'kv' ? null : resolveKv(env);
   if (kv) {
     try {
       const cached = await kv.get(`cfg:${key}`, { type: 'json' });
@@ -118,7 +131,7 @@ export async function getConfig(key, env) {
 /** Write a JSON document to the config namespace and refresh the KV cache. */
 export async function setConfig(key, value, env) {
   await store(NS.config).setJSON(key, value, { cacheControl: null });
-  const kv = resolveKv(env);
+  const kv = storageBackend() === 'kv' ? null : resolveKv(env);
   if (kv) {
     try { await kv.put(`cfg:${key}`, JSON.stringify(value)); } catch { /* best-effort */ }
   }
@@ -126,7 +139,7 @@ export async function setConfig(key, value, env) {
 
 export async function deleteConfig(key, env) {
   await store(NS.config).delete(key);
-  const kv = resolveKv(env);
+  const kv = storageBackend() === 'kv' ? null : resolveKv(env);
   if (kv) {
     try { await kv.delete(`cfg:${key}`); } catch { /* best-effort */ }
   }
