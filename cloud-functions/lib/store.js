@@ -16,23 +16,26 @@
  *   freellm-sessions    → dashboard sessions
  *   freellm-users       → dashboard users
  *
- * Backends, in the order the deployment picks one:
+ * Backends, in the order the deployment tries them — and it FAILS OVER, step by
+ * step, like a chain of backups:
  *
- *   1. KV   — the EdgeOne KV namespace bound as `KV` (or `my_kv`). Preferred
- *             when the binding resolves and passes a write/read/delete probe.
- *             Note the platform documents KV for Edge Functions only, so in a
- *             Node Function it usually is not there; the probe decides, and a
- *             missing binding simply falls through.
- *   2. Neon — `DATABASE_URL` (serverless Postgres).
- *   3. Blob — the default; strong-consistency reads, 25 MB per object.
+ *   1. Neon — `DATABASE_URL` (serverless Postgres), the primary.
+ *   2. KV   — the EdgeOne KV namespace bound to the project (whatever name the
+ *             operator gave it; `KV` and `my_kv` are the documented ones). It
+ *             is probed once with a write/read/delete round trip, so a binding
+ *             that exists but cannot be used from this runtime drops out.
+ *   3. Blob — the EdgeOne Blob namespaces; always available, strong reads.
  *
- * A failure on a write path is surfaced to the caller — losing a row must be
- * visible, never silently downgraded to memory.
+ * Every operation walks that chain: if the current backend throws (Neon out of
+ * quota answers 402, say), it is marked down for a minute and the same call is
+ * retried on the next one. A write that lands on a backup stays there until the
+ * primary comes back; `/healthz?deep=1` reports which backend answered the
+ * probe and which ones are down, so the state is visible rather than silent.
  */
 
 import { getStore } from '@edgeone/pages-blob';
 import { pgStore } from './pg-store.js';
-import { kvStore, bindKv } from './kv-store.js';
+import { kvStore, probeKv } from './kv-store.js';
 
 export const NS = {
   config: 'freellm-config',
@@ -50,42 +53,97 @@ const stores = new Map();
 let activeDbUrl = '';
 let kvReady = null;
 let kvChecked = false;
+let kvDetail = null;
 
-/** Pick the backing store for this request: KV when its binding works, else
- *  Neon when DATABASE_URL is set, else the Blob namespaces. The router awaits
- *  this once per request (the KV probe is cached after the first call). */
-export async function configureStorage(env) {
+/** How long a backend that threw is skipped before it is tried again. */
+const DOWN_MS = 60_000;
+const downUntil = { neon: 0, kv: 0, blob: 0 };
+
+/** Pick the backends for this request: Neon when DATABASE_URL is set, then KV
+ *  when its binding works, then Blob. The router awaits this once per request
+ *  (the KV probe is cached after the first call). */
+export async function configureStorage(env, context) {
   const url = env && env.DATABASE_URL ? String(env.DATABASE_URL).trim() : '';
   if (url !== activeDbUrl) {
     activeDbUrl = url;
     stores.clear();
+    downUntil.neon = 0;
   }
   if (!kvChecked) {
     kvChecked = true;
-    kvReady = await bindKv(env);
+    const result = await probeKv(env, context);
+    kvReady = result.kv;
+    kvDetail = { source: result.source, error: result.error, probes: result.probes };
   }
 }
 
-/** 'kv', 'neon' or 'blob'. Reported by /healthz; no connection string is ever
- *  returned. */
-export function storageBackend() {
-  if (kvReady) return 'kv';
-  return activeDbUrl ? 'neon' : 'blob';
+/** The backends this request may use, primary first. Blob is the floor: if it
+ *  fails too the operation throws. */
+function candidates() {
+  const now = Date.now();
+  const out = [];
+  if (activeDbUrl && downUntil.neon <= now) out.push('neon');
+  if (kvReady && downUntil.kv <= now) out.push('kv');
+  if (downUntil.blob <= now) out.push('blob');
+  return out.length > 0 ? out : ['blob'];
 }
 
-function store(ns) {
-  const cacheKey = `${storageBackend()}:${ns}`;
+/** The backend currently serving (what /healthz reports). */
+export function storageBackend() {
+  return candidates()[0];
+}
+
+/** Every backend that is configured or bound, regardless of health. */
+export function storageChain() {
+  const chain = [];
+  if (activeDbUrl) chain.push('neon');
+  if (kvReady) chain.push('kv');
+  chain.push('blob');
+  return chain;
+}
+
+function implFor(backend, ns) {
+  const cacheKey = `${backend}:${ns}`;
   if (!stores.has(cacheKey)) {
-    const impl = kvReady ? kvStore(kvReady, ns) : (activeDbUrl ? pgStore(activeDbUrl, ns) : getStore(ns));
+    const impl = backend === 'neon' ? pgStore(activeDbUrl, ns)
+      : backend === 'kv' ? kvStore(kvReady, ns)
+        : getStore(ns);
     stores.set(cacheKey, impl);
   }
   return stores.get(cacheKey);
 }
 
+/** One store for one namespace, with failover across the chain. */
+function store(ns) {
+  const run = async (method, args) => {
+    let lastErr;
+    for (const backend of candidates()) {
+      try {
+        return await implFor(backend, ns)[method](...args);
+      } catch (err) {
+        downUntil[backend] = Date.now() + DOWN_MS;
+        lastErr = err;
+        console.error(`[store] ${backend} failed on ${ns}.${method}; failing over: ${err && err.message ? err.message : err}`);
+      }
+    }
+    throw lastErr;
+  };
+  return {
+    get: (...a) => run('get', a),
+    set: (...a) => run('set', a),
+    setJSON: (...a) => run('setJSON', a),
+    delete: (...a) => run('delete', a),
+    list: (...a) => run('list', a),
+  };
+}
+
 /** Test hook: drop cached Store instances, the selected DATABASE_URL and the
  *  KV probe so a swapped backing implementation (or a cleared namespace) is
  *  picked up. */
-export function _resetStores() { stores.clear(); activeDbUrl = ''; kvProbeDone = false; kvBinding = null; kvReady = null; kvChecked = false; }
+export function _resetStores() {
+  stores.clear(); activeDbUrl = ''; kvProbeDone = false; kvBinding = null; kvReady = null; kvChecked = false; kvDetail = null;
+  downUntil.neon = 0; downUntil.kv = 0; downUntil.blob = 0;
+}
 
 // ---------------------------------------------------------------- KV cache
 
@@ -105,6 +163,11 @@ function resolveKv(env) {
   return kvBinding;
 }
 
+/** Why the KV binding was accepted or rejected (for /healthz?deep=1). */
+export function kvDiagnostics() {
+  return kvDetail;
+}
+
 export function kvStatus(env) {
   if (kvChecked) return kvReady ? 'bound' : 'not-bound';
   return resolveKv(env) ? 'bound' : 'not-bound';
@@ -114,7 +177,7 @@ export function kvStatus(env) {
 
 /** Read a JSON document from the config namespace (strong read). */
 export async function getConfig(key, env) {
-  const kv = storageBackend() === 'kv' ? null : resolveKv(env);
+  const kv = kvReady ? null : resolveKv(env);
   if (kv) {
     try {
       const cached = await kv.get(`cfg:${key}`, { type: 'json' });
@@ -131,7 +194,7 @@ export async function getConfig(key, env) {
 /** Write a JSON document to the config namespace and refresh the KV cache. */
 export async function setConfig(key, value, env) {
   await store(NS.config).setJSON(key, value, { cacheControl: null });
-  const kv = storageBackend() === 'kv' ? null : resolveKv(env);
+  const kv = kvReady ? null : resolveKv(env);
   if (kv) {
     try { await kv.put(`cfg:${key}`, JSON.stringify(value)); } catch { /* best-effort */ }
   }
@@ -139,7 +202,7 @@ export async function setConfig(key, value, env) {
 
 export async function deleteConfig(key, env) {
   await store(NS.config).delete(key);
-  const kv = storageBackend() === 'kv' ? null : resolveKv(env);
+  const kv = kvReady ? null : resolveKv(env);
   if (kv) {
     try { await kv.delete(`cfg:${key}`); } catch { /* best-effort */ }
   }
@@ -246,7 +309,15 @@ export async function getCounter(name) {
 /** Storage self-check used by /healthz: verifies the Blob credential is
  *  usable from this runtime (writes + reads + deletes a probe object). */
 export async function probeStorage(env) {
-  const report = { backend: storageBackend(), blob: 'unknown', kv: kvStatus(env), detail: null };
+  const report = {
+    backend: storageBackend(),
+    chain: storageChain(),
+    down: Object.entries(downUntil).filter(([, until]) => until > Date.now()).map(([name]) => name),
+    blob: 'unknown',
+    kv: kvStatus(env),
+    kvProbe: kvDetail,
+    detail: null,
+  };
   try {
     const s = store(NS.config);
     const key = `_probe/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

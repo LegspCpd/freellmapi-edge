@@ -38,7 +38,7 @@ import { signSession, verifySession, looksLikeSession } from './session.js';
 import { BUILD_SECRET } from './build-secret.js';
 import {
   getConfig, setConfig, recordRequest, listRequests,
-  incrementCounter, getCounter, probeStorage, kvStatus, configureStorage,
+  incrementCounter, getCounter, probeStorage, kvStatus, kvDiagnostics, configureStorage,
 } from './store.js';
 import * as api from './api.js';
 import { handleOriginal, runtimeStatus, scheduleDueTasks } from './legacy-app.js';
@@ -263,6 +263,7 @@ async function handleRoot(env) {
 async function handleHealth(request, env) {
   const deep = new URL(request.url).searchParams.get('deep') === '1';
   const body = { ok: true, at: new Date().toISOString(), kv: kvStatus(env) };
+  if (deep) body.kvProbe = kvDiagnostics();
   if (deep) body.storage = await probeStorage(env);
   return json(body);
 }
@@ -711,7 +712,7 @@ export function isLegacyRoute(path, method) {
 }
 export async function handleRequest(context) {
   const { request, env = {} } = context;
-  await configureStorage(env);
+  await configureStorage(env, context);
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const method = request.method.toUpperCase();

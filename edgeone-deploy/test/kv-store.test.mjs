@@ -88,3 +88,20 @@ test('a binding that cannot be used falls back to Blob instead of breaking', asy
   await store.setConfig('fallback', { ok: true }, env);
   assert.deepEqual(await store.getConfig('fallback', env), { ok: true });
 });
+
+test('a failing primary fails over to the next backend in the chain', async () => {
+  const kv = fakeKv();
+  // DATABASE_URL points at a host that cannot be reached: every Neon call
+  // throws, so the store must mark it down and serve from KV instead.
+  const env = { DATABASE_URL: 'postgresql://user:pass@127.0.0.1:1/none', KV: kv };
+  await store.configureStorage(env);
+  assert.deepEqual(store.storageChain(), ['neon', 'kv', 'blob']);
+
+  await store.setConfig('failover', { served: 'kv' }, env);
+  assert.deepEqual(await store.getConfig('failover', env), { served: 'kv' });
+  assert.equal(store.storageBackend(), 'kv', 'neon is marked down after the first failure');
+
+  const probe = await store.probeStorage(env);
+  assert.equal(probe.backend, 'kv');
+  assert.ok(probe.down.includes('neon'));
+});

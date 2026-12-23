@@ -183,9 +183,19 @@ cd client && npm test                                                           
 
 | 顺序 | 条件 | 说明 |
 | --- | --- | --- |
-| 1 | 绑定了 KV 命名空间（变量名 `KV` 或 `my_kv`） | 启动时做一次 write/read/delete 探针，能用就优先用 KV。注意官方文档写明 **KV 目前只在 Edge Functions 提供**，Node 函数里通常取不到绑定——取不到就自动往下走，不会报错 |
-| 2 | `DATABASE_URL` 有值 | Neon / Postgres（serverless）。额度用尽时 Neon 会返回 402，所有写入都会失败 |
-| 3 | 都没有 | **EdgeOne Blob（默认，强一致，免费额度更大）** |
+| 1 | `DATABASE_URL` 有值 | Neon / Postgres（serverless），主库 |
+| 2 | 项目里绑定了 KV 命名空间 | 变量名随意（`KV` / `my_kv` 是文档里的例子，其它名字也认）。绑定后会做一次 write/read/delete 探针，能用才进入链条 |
+| 3 | 永远可用 | **EdgeOne Blob（免费、强一致）**，链条的兜底 |
+
+**自动切换**：每个读写操作按上面的顺序走，当前后端抛错（例如 Neon 额度用尽回 402）就把它标记为"宕机 1 分钟"，同一个操作立刻在下一个后端重试。写到备库的数据会留在备库，等主库恢复后再按主库走——`GET /healthz?deep=1` 会告诉你现在是哪个后端在服务、链条是什么、哪些宕机了，以及 KV 探针看到的诊断信息：
+
+```json
+{"ok":true,"kv":"not-bound",
+ "storage":{"backend":"blob","chain":["neon","kv","blob"],"down":["neon"],"blob":"ok"},
+ "kvProbe":{"error":"no KV binding visible","probes":[]}}
+```
+
+注意官方文档写明 **KV 目前只在 Edge Functions 提供**；Node 函数里如果看不到绑定，`kvProbe.error` 会直接告诉你（"no KV binding visible" / "binding present but unusable"），不会让整站挂掉。
 
 `GET /healthz?deep=1` 会直接告诉你现在是哪个后端、以及当前后端能不能写：
 

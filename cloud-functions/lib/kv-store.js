@@ -93,32 +93,74 @@ export function kvStore(kv, ns) {
 }
 
 /**
- * Resolve the KV binding named `KV` (also accepts `my_kv`, the name the docs
- * use) from the global scope or from `context.env`, then prove it works with a
- * write/read/delete probe. Returns null when there is no binding or it cannot
- * be used from this runtime.
+ * Resolve a bound KV namespace, whatever the operator named it.
+ *
+ * The docs bind namespaces as globals (`my_kv`, `KV`); a Node Function may also
+ * see them on `context.env` or on the context itself. Rather than insist on one
+ * name, every candidate from those three places is inspected and the first
+ * object that quacks like KV (get + put) is probed with a write/read/delete
+ * round trip — a binding that resolves but cannot be used from this runtime
+ * must drop out instead of failing every request.
+ *
+ * Returns `{ kv, source, probes, error }`, where `probes` lists what was seen
+ * (handy in /healthz?deep=1) so "not bound" is distinguishable from "bound but
+ * unusable".
  */
-export async function bindKv(env) {
+export async function probeKv(env, context) {
+  const seen = [];
   const candidates = [];
+
+  const consider = (value, source) => {
+    if (!value || typeof value !== 'object') return;
+    const get = typeof value.get === 'function';
+    const put = typeof value.put === 'function';
+    const list = typeof value.list === 'function';
+    if (!get && !put) return;
+    seen.push(`${source}:get=${get},put=${put},list=${list}`);
+    if (get && put) candidates.push({ value, source });
+  };
+
+  // Bindings documented as globals, then any other global that looks like KV.
   for (const name of ['KV', 'my_kv']) {
     try {
-      // eslint-disable-next-line no-eval
-      const globalValue = (0, eval)(`typeof ${name} === 'undefined' ? undefined : ${name}`);
-      if (globalValue) candidates.push(globalValue);
-    } catch { /* no global */ }
-    if (env && typeof env === 'object' && env[name]) candidates.push(env[name]);
+      const value = (0, eval)(`typeof ${name} === 'undefined' ? undefined : ${name}`);
+      consider(value, `global.${name}`);
+    } catch { /* not a global */ }
   }
-  const kv = candidates.find((c) => c && typeof c.get === 'function' && typeof c.put === 'function');
-  if (!kv) return null;
-
-  const probe = `freellm_probe_${Date.now()}`;
   try {
-    await kv.put(probe, 'ok');
-    const back = await kv.get(probe, { type: 'text' });
-    await kv.delete(probe);
-    if (back !== 'ok') return null;
-  } catch {
-    return null;
+    const globalNames = Object.keys(globalThis).filter((k) => /kv/i.test(k) && !['KV', 'my_kv'].includes(k));
+    for (const name of globalNames.slice(0, 20)) consider(globalThis[name], `globalThis.${name}`);
+  } catch { /* ignore */ }
+
+  for (const [scope, source] of [[env, 'env'], [context, 'context'], [context && context.env, 'context.env']]) {
+    if (!scope || typeof scope !== 'object') continue;
+    for (const [name, value] of Object.entries(scope)) {
+      if (!/kv/i.test(name) && !(value && typeof value === 'object' && typeof value.get === 'function' && typeof value.put === 'function')) continue;
+      consider(value, `${source}.${name}`);
+    }
   }
-  return kv;
+
+  if (candidates.length === 0) {
+    return { kv: null, source: null, probes: seen, error: seen.length ? 'found but not a KV namespace' : 'no KV binding visible' };
+  }
+
+  const probeKey = `freellm_probe_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  for (const candidate of candidates) {
+    try {
+      await candidate.value.put(probeKey, 'ok');
+      const back = await candidate.value.get(probeKey, { type: 'text' });
+      await candidate.value.delete(probeKey);
+      if (back === 'ok') return { kv: candidate.value, source: candidate.source, probes: seen, error: null };
+      seen.push(`${candidate.source}: probe read back ${JSON.stringify(back)}`);
+    } catch (err) {
+      seen.push(`${candidate.source}: probe failed (${err && err.message ? err.message : err})`);
+    }
+  }
+  return { kv: null, source: null, probes: seen, error: 'binding present but unusable from this runtime' };
+}
+
+/** Backwards-compatible wrapper: the binding, or null. */
+export async function bindKv(env, context) {
+  const result = await probeKv(env, context);
+  return result.kv;
 }
