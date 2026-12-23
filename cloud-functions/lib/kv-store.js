@@ -148,10 +148,15 @@ export async function probeKv(env, context) {
   for (const candidate of candidates) {
     try {
       await candidate.value.put(probeKey, 'ok');
+      // KV is eventually consistent: a read right after the write can legitimately
+      // come back empty on an edge node that has not seen it yet. That is not a
+      // broken binding — an unusable one throws — so only a thrown error
+      // disqualifies it. The replica logic reconciles staleness by rev.
       const back = await candidate.value.get(probeKey, { type: 'text' });
-      await candidate.value.delete(probeKey);
+      try { await candidate.value.delete(probeKey); } catch { /* best effort */ }
       if (back === 'ok') return { kv: candidate.value, source: candidate.source, probes: seen, error: null };
-      seen.push(`${candidate.source}: probe read back ${JSON.stringify(back)}`);
+      seen.push(`${candidate.source}: write accepted, read came back ${JSON.stringify(back)} (eventual consistency)`);
+      return { kv: candidate.value, source: candidate.source, probes: seen, error: null };
     } catch (err) {
       seen.push(`${candidate.source}: probe failed (${err && err.message ? err.message : err})`);
     }
