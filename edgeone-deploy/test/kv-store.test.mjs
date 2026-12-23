@@ -52,77 +52,45 @@ test('kv keys are escaped into the KV alphabet and keep their prefix', () => {
   assert.ok(encodeKvKey('freellm-requests/req/2026/12/23/1.json').startsWith(prefix));
 });
 
-test('KV is picked over Blob and serves documents and rows', async () => {
+test('KV joins the chain as a cache, never as the record', async () => {
   const kv = fakeKv();
   const env = { KV: kv };
   await store.configureStorage(env);
-  assert.equal(store.storageBackend(), 'kv');
-  assert.equal(store.kvStatus(env), 'bound');
 
+  assert.equal(store.authoritativeBackend(), 'blob', 'Blob owns the data when there is no DATABASE_URL');
+  assert.deepEqual(store.storageChain(), ['blob', 'kv']);
+  assert.equal(store.kvStatus(env), 'bound');
+  assert.equal(store.storageMode(), 'primary');
+
+  // Writes go to the authoritative store and are mirrored into the cache.
   await store.setConfig('hello', { a: 1 }, env);
   assert.deepEqual(await store.getConfig('hello', env), { a: 1 });
-
-  await store.putRow(store.NS.keys, 'k1', { id: 1, label: 'groq' });
-  await store.putRow(store.NS.keys, 'k2', { id: 2, label: 'kilo' });
-  assert.deepEqual(await store.getRow(store.NS.keys, 'k1'), { id: 1, label: 'groq' });
-  const rows = await store.listRows(store.NS.keys, { limit: 10 });
-  assert.equal(rows.length, 2);
-  await store.deleteRow(store.NS.keys, 'k1');
-  assert.equal(await store.getRow(store.NS.keys, 'k1'), null);
-
-  assert.equal(await store.incrementCounter('hits', 2), 2);
-  assert.equal(await store.getCounter('hits'), 2);
-
-  const probe = await store.probeStorage(env);
-  assert.equal(probe.backend, 'kv');
-  assert.equal(probe.blob, 'ok');
+  await new Promise((r) => setTimeout(r, 20));
+  const mirrored = [...kv.data.entries()].filter(([k]) => k.includes('hello'));
+  assert.ok(mirrored.length > 0, 'the KV cache received the mirrored document');
 });
 
-test('a binding that cannot be used falls back to Blob instead of breaking', async () => {
-  const env = { KV: fakeKv({ failProbe: true }) };
-  await store.configureStorage(env);
-  assert.equal(store.storageBackend(), 'blob');
-  assert.equal(store.kvStatus(env), 'not-bound');
-
-  // The Blob harness still serves the store.
-  await store.setConfig('fallback', { ok: true }, env);
-  assert.deepEqual(await store.getConfig('fallback', env), { ok: true });
-});
-
-test('a failing primary fails over to the next backend in the chain', async () => {
+test('when the authoritative store fails, reads come from the cache and writes are refused', async () => {
   const kv = fakeKv();
-  // DATABASE_URL points at a host that cannot be reached: every Neon call
-  // throws, so the store must mark it down and serve from KV instead.
+  // DATABASE_URL points at a host that cannot be reached: Neon is
+  // authoritative and always throws.
   const env = { DATABASE_URL: 'postgresql://user:pass@127.0.0.1:1/none', KV: kv };
   await store.configureStorage(env);
-  assert.deepEqual(store.storageChain(), ['neon', 'kv', 'blob']);
+  assert.equal(store.authoritativeBackend(), 'neon');
+  assert.deepEqual(store.storageChain(), ['neon', 'blob', 'kv']);
 
-  await store.setConfig('failover', { served: 'kv' }, env);
-  assert.deepEqual(await store.getConfig('failover', env), { served: 'kv' });
-  assert.equal(store.storageBackend(), 'kv', 'neon is marked down after the first failure');
+  // A write must fail rather than land in a cache and become the new truth.
+  await assert.rejects(() => store.setConfig('snapshot', { rev: 99 }, env));
+  assert.equal(store.storageMode(), 'cache-read-only');
+
+  // Seed the cache the way a previous successful mirror would have, then read
+  // it back while the primary is down.
+  const { encodeKvKey } = await import('../../cloud-functions/lib/kv-store.js');
+  kv.data.set(encodeKvKey(`${store.NS.config}/snapshot`), JSON.stringify({ rev: 7 }));
+  assert.deepEqual(await store.getConfig('snapshot', env), { rev: 7 });
+  assert.equal(store.storageMode(), 'cache-read-only');
 
   const probe = await store.probeStorage(env);
-  assert.equal(probe.backend, 'kv');
-  assert.ok(probe.down.includes('neon'));
-});
-
-test('the database image never moves between backends during failover', async () => {
-  const kv = fakeKv();
-  // Neon is dead from the start: the snapshot is served by KV and must keep
-  // being written to KV, never to a different store.
-  const env = { DATABASE_URL: 'postgresql://user:pass@127.0.0.1:1/none', KV: kv };
-  await store.configureStorage(env);
-
-  await store.setConfig('db/snapshot:v1', { b64: 'newer', rev: 5 }, env);  // first write: no pin yet
-  const read = await store.getConfig('db/snapshot:v1', env);
-  assert.deepEqual(read, { b64: 'newer', rev: 5 });
-
-  // A second write after the read must land in the same backend the read came
-  // from (KV), even if the chain would now prefer something else.
-  await store.setConfig('db/snapshot:v1', { b64: 'newer', rev: 6 }, env);
-  const probe = await store.probeStorage(env);
-  const pinnedSnapshot = probe.pinned.find((p) => p.key === 'freellm-config:db/snapshot:v1');
-  assert.ok(pinnedSnapshot, 'snapshot is pinned after its first read');
-  assert.equal(pinnedSnapshot.backend, 'kv');
-  assert.equal((await store.getConfig('db/snapshot:v1', env)).rev, 6);
+  assert.equal(probe.mode, 'cache-read-only');
+  assert.equal(probe.blob, 'read-only');
 });

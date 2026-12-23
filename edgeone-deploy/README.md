@@ -177,38 +177,29 @@ cd client && npm test                                                           
 
 注意：以后 `node scripts/sync-upstream.mjs` 合并上游时，上游会把这些被删掉的路径**重新带回来**，需要按提示丢弃（`git checkout --ours` / `git rm -r`）。这是主动精简与"零冲突跟随上游"之间的取舍。
 
-## 存储后端（按优先级自动选）
+## 存储：一个权威库 + 两个缓存
 
-端口把整库存成一份 SQLite 镜像，落在哪由环境决定，**每次请求自动判定、无需配置开关**：
-
-| 顺序 | 条件 | 说明 |
-| --- | --- | --- |
-| 1 | `DATABASE_URL` 有值 | Neon / Postgres（serverless），主库 |
-| 2 | 项目里绑定了 KV 命名空间 | 变量名随意（`KV` / `my_kv` 是文档里的例子，其它名字也认）。绑定后会做一次 write/read/delete 探针，能用才进入链条 |
-| 3 | 永远可用 | **EdgeOne Blob（免费、强一致）**，链条的兜底 |
-
-**自动切换**：每个读写操作按上面的顺序走，当前后端抛错（例如 Neon 额度用尽回 402）就把它标记为"宕机 1 分钟"，同一个操作立刻在下一个后端重试。写到备库的数据会留在备库，等主库恢复后再按主库走——`GET /healthz?deep=1` 会告诉你现在是哪个后端在服务、链条是什么、哪些宕机了，以及 KV 探针看到的诊断信息：
-
-```json
-{"ok":true,"kv":"not-bound",
- "storage":{"backend":"blob","chain":["neon","kv","blob"],"down":["neon"],"blob":"ok"},
- "kvProbe":{"error":"no KV binding visible","probes":[]}}
+```
+DATABASE_URL 有值  →  Neon 是权威库，Blob 与 KV 缓存它
+DATABASE_URL 为空  →  Blob 是权威库，KV 缓存它
 ```
 
-注意官方文档写明 **KV 目前只在 Edge Functions 提供**；Node 函数里如果看不到绑定，`kvProbe.error` 会直接告诉你（"no KV binding visible" / "binding present but unusable"），不会让整站挂掉。
+规则很简单，也很关键：
 
-`GET /healthz?deep=1` 会直接告诉你现在是哪个后端、以及当前后端能不能写：
+- **写只写权威库**，写成功后**尽力**镜像一份到缓存（Blob / KV）。
+- **读先读权威库**；权威库**报错**时才读缓存，并进入 **`cache-read-only`** 模式：只读、不再接受写入，直到权威库恢复。
+- 缓存**永远不接收写入**。这一点是上次 Neon 额度爆掉把库回滚到旧副本的直接原因，所以现在写死在代码里（并有测试守着）。
+
+`GET /healthz?deep=1` 一眼看清当前状态：
 
 ```json
-{"ok":true,"kv":"not-bound","storage":{"backend":"blob","blob":"ok"}}
+{"ok":true,"kv":"not-bound","kvProbe":{"error":"no KV binding visible"},
+ "storage":{"backend":"neon","authoritative":"neon","mode":"primary",
+            "chain":["neon","blob"],"blob":"ok","pinned":[]}}
 ```
 
-存储层出问题时的典型特征：`/healthz` 200 但 `storage.detail` 里带上游错误（例如 Neon 的 `exceeded the quota`），登录会 500，因为登录要写会话。遇到这种情况：把 `DATABASE_URL` 清掉回到 Blob，或者换一个还有额度的 Neon 项目。
-
-### 两条数据安全规则（踩过坑之后加的）
-
-1. **快照钉在后端**：某个 key 从哪个后端读出来，后续写就一直写回那个后端，不会因为故障切换把数据库镜像搬到另一个存储——否则"备库里的旧副本"会在主库恢复后覆盖主库的新数据。
-2. **空库不覆盖有数据的库**：如果本次启动是从"没有快照"开始（比如存储故障导致读失败），而存储里其实存在 rev>0 的镜像，`flush()` 会**拒绝写入**并打日志，绝不会用刚建好的空 schema 盖掉你的 key 和目录。之前 Neon 额度爆掉时基线重放就是这样发生的。
+- `mode: cache-read-only` = 权威库挂了，正在用缓存顶着，写入会被拒绝（返回错误而不是"假成功"）。
+- `kvProbe` 说明 KV 绑定为什么没被用上（`no KV binding visible` / `binding present but unusable`）。
 
 ## 已知限制
 

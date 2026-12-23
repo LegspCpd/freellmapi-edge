@@ -16,21 +16,20 @@
  *   freellm-sessions    → dashboard sessions
  *   freellm-users       → dashboard users
  *
- * Backends, in the order the deployment tries them — and it FAILS OVER, step by
- * step, like a chain of backups:
+ * One store is AUTHORITATIVE, the others are CACHES of it:
  *
- *   1. Neon — `DATABASE_URL` (serverless Postgres), the primary.
- *   2. KV   — the EdgeOne KV namespace bound to the project (whatever name the
- *             operator gave it; `KV` and `my_kv` are the documented ones). It
- *             is probed once with a write/read/delete round trip, so a binding
- *             that exists but cannot be used from this runtime drops out.
- *   3. Blob — the EdgeOne Blob namespaces; always available, strong reads.
+ *   DATABASE_URL set  → Neon is authoritative; Blob and KV cache the data.
+ *   no DATABASE_URL   → Blob is authoritative; KV caches it.
  *
- * Every operation walks that chain: if the current backend throws (Neon out of
- * quota answers 402, say), it is marked down for a minute and the same call is
- * retried on the next one. A write that lands on a backup stays there until the
- * primary comes back; `/healthz?deep=1` reports which backend answered the
- * probe and which ones are down, so the state is visible rather than silent.
+ * Writes go to the authoritative store only, and are mirrored into the caches
+ * best-effort afterwards. A cache is read ONLY when the authoritative store
+ * throws (Neon out of quota answering 402, say), and in that state the
+ * deployment serves reads from the cache and REFUSES writes until the primary
+ * answers again. That asymmetry is deliberate: letting a cache accept writes is
+ * what once rolled the whole database back to an older copy.
+ *
+ * `/healthz?deep=1` reports the authoritative backend, the chain, and whether
+ * it is currently serving its own data or a cached copy (`mode`).
  */
 
 import { getStore } from '@edgeone/pages-blob';
@@ -55,9 +54,11 @@ let kvReady = null;
 let kvChecked = false;
 let kvDetail = null;
 
-/** How long a backend that threw is skipped before it is tried again. */
-const DOWN_MS = 60_000;
-const downUntil = { neon: 0, kv: 0, blob: 0 };
+/** True once the authoritative store threw: reads are served from the caches
+ *  and writes are refused until it answers again. */
+let cacheReadOnly = false;
+/** Keys currently served from a cache rather than the primary (diagnostics). */
+const cacheServed = new Set();
 
 /** Pick the backends for this request: Neon when DATABASE_URL is set, then KV
  *  when its binding works, then Blob. The router awaits this once per request
@@ -67,7 +68,8 @@ export async function configureStorage(env, context) {
   if (url !== activeDbUrl) {
     activeDbUrl = url;
     stores.clear();
-    downUntil.neon = 0;
+    cacheReadOnly = false;
+    cacheServed.clear();
   }
   if (!kvChecked) {
     kvChecked = true;
@@ -77,34 +79,41 @@ export async function configureStorage(env, context) {
   }
 }
 
-/** The backends this request may use, primary first. Blob is the floor: if it
- *  fails too the operation throws. */
-function candidates() {
-  const now = Date.now();
-  const out = [];
-  if (activeDbUrl && downUntil.neon <= now) out.push('neon');
-  if (kvReady && downUntil.kv <= now) out.push('kv');
-  if (downUntil.blob <= now) out.push('blob');
-  return out.length > 0 ? out : ['blob'];
+/** The store that owns the data. */
+export function authoritativeBackend() {
+  return activeDbUrl ? 'neon' : 'blob';
 }
 
-/** The backend currently serving (what /healthz reports). */
-export function storageBackend() {
-  return candidates()[0];
-}
-
-/** Keys currently pinned to the backend they were read from. */
-export function pinnedKeys() {
-  return [...pinnedBackend.entries()].map(([key, backend]) => ({ key, backend }));
-}
-
-/** Every backend that is configured or bound, regardless of health. */
+/** Every backend this deployment can reach, authoritative first. */
 export function storageChain() {
-  const chain = [];
-  if (activeDbUrl) chain.push('neon');
+  const chain = [authoritativeBackend()];
+  if (authoritativeBackend() !== 'blob') chain.push('blob');
   if (kvReady) chain.push('kv');
-  chain.push('blob');
   return chain;
+}
+
+/** The backend serving right now: the primary, or a cache while it is down. */
+export function storageBackend() {
+  if (!cacheReadOnly) return authoritativeBackend();
+  return cacheServed.size > 0 ? [...cacheServed.values()][0] : (storageChain()[1] || 'blob');
+}
+
+/** 'primary' or 'cache-read-only'. */
+export function storageMode() {
+  return cacheReadOnly ? 'cache-read-only' : 'primary';
+}
+
+/** Keys currently answered from a cache instead of the primary. */
+export function pinnedKeys() {
+  return [...cacheServed].map((key) => ({ key, backend: 'cache' }));
+}
+
+function cacheBackends() {
+  const auth = authoritativeBackend();
+  const caches = [];
+  if (auth !== 'blob') caches.push('blob');
+  if (kvReady) caches.push('kv');
+  return caches;
 }
 
 function implFor(backend, ns) {
@@ -118,56 +127,70 @@ function implFor(backend, ns) {
   return stores.get(cacheKey);
 }
 
-/**
- * One store for one namespace, with failover across the chain.
- *
- * A key that was READ from a backend stays pinned to that backend for writes:
- * failover must never move the database image between stores, or an older copy
- * served by a backup during an outage would be written back over the primary's
- * newer state the moment the primary recovered.
- */
-const pinnedBackend = new Map(); // `${ns}:${key}` -> backend
+/** Copy a successful write into the caches. Best effort by design: a cache is
+ *  an optimisation, never the record. */
+function mirror(ns, method, args) {
+  for (const backend of cacheBackends()) {
+    Promise.resolve()
+      .then(() => implFor(backend, ns)[method](...args))
+      .catch((err) => console.warn(`[store] cache ${backend} could not mirror ${ns}.${method}: ${err && err.message ? err.message : err}`));
+  }
+}
 
-function pinnedKey(ns, key) { return `${ns}:${key}`; }
-
+/** One store for one namespace: the authoritative backend for writes, its
+ *  caches for reads the primary cannot answer. */
 function store(ns) {
-  const runOnce = async (backend, method, args) => implFor(backend, ns)[method](...args);
+  const primary = () => implFor(authoritativeBackend(), ns);
 
-  const run = async (method, args) => {
+  const read = async (method, args) => {
     const key = args[0];
-    const pin = typeof key === 'string' ? pinnedBackend.get(pinnedKey(ns, key)) : undefined;
-    if (pin) {
-      // Pinned writes/reads go to exactly one backend; a failure is reported
-      // so the caller can retry later instead of splitting the data.
-      const value = await runOnce(pin, method, args);
-      downUntil[pin] = 0;
+    try {
+      const value = await primary()[method](...args);
+      cacheReadOnly = false;
+      if (typeof key === 'string') cacheServed.delete(`${ns}:${key}`);
       return value;
-    }
-    let lastErr;
-    for (const backend of candidates()) {
-      try {
-        const value = await runOnce(backend, method, args);
-        // Pin only a read that actually found something: a null answer from
-        // one backend must not stop another from serving the key later.
-        if (method === 'get' && typeof key === 'string' && value !== null && value !== undefined) {
-          pinnedBackend.set(pinnedKey(ns, key), backend);
+    } catch (err) {
+      cacheReadOnly = true;
+      const failures = [];
+      for (const backend of cacheBackends()) {
+        try {
+          const cached = await implFor(backend, ns)[method](...args);
+          if (cached !== null && cached !== undefined) {
+            if (typeof key === 'string') cacheServed.add(`${ns}:${key}`);
+            console.warn(`[store] ${authoritativeBackend()} unavailable (${err && err.message ? err.message : err}); serving ${ns}.${method} from the ${backend} cache, read-only`);
+            return cached;
+          }
+          failures.push(`${backend}=miss`);
+        } catch (cacheErr) {
+          failures.push(`${backend}=${cacheErr && cacheErr.message ? cacheErr.message : cacheErr}`);
         }
-        return value;
-      } catch (err) {
-        downUntil[backend] = Date.now() + DOWN_MS;
-        lastErr = err;
-        console.error(`[store] ${backend} failed on ${ns}.${method}; failing over: ${err && err.message ? err.message : err}`);
       }
+      console.error(`[store] ${authoritativeBackend()} failed on ${ns}.${method} and no cache answered (${failures.join(', ')})`);
+      throw err;
     }
-    throw lastErr;
+  };
+
+  const write = async (method, args) => {
+    // Only the authoritative store accepts writes; a failure here switches the
+    // deployment into cache-read-only mode instead of handing the write to a
+    // cache, so a stale copy can never become the new truth.
+    try {
+      const value = await primary()[method](...args);
+      cacheReadOnly = false;
+      mirror(ns, method, args);
+      return value;
+    } catch (err) {
+      cacheReadOnly = true;
+      throw err;
+    }
   };
 
   return {
-    get: (...a) => run('get', a),
-    set: (...a) => run('set', a),
-    setJSON: (...a) => run('setJSON', a),
-    delete: (...a) => run('delete', a),
-    list: (...a) => run('list', a),
+    get: (...a) => read('get', a),
+    list: (...a) => read('list', a),
+    set: (...a) => write('set', a),
+    setJSON: (...a) => write('setJSON', a),
+    delete: (...a) => write('delete', a),
   };
 }
 
@@ -176,7 +199,7 @@ function store(ns) {
  *  picked up. */
 export function _resetStores() {
   stores.clear(); activeDbUrl = ''; kvProbeDone = false; kvBinding = null; kvReady = null; kvChecked = false; kvDetail = null;
-  downUntil.neon = 0; downUntil.kv = 0; downUntil.blob = 0; pinnedBackend.clear();
+  cacheReadOnly = false; cacheServed.clear();
 }
 
 // ---------------------------------------------------------------- KV cache
@@ -345,8 +368,9 @@ export async function getCounter(name) {
 export async function probeStorage(env) {
   const report = {
     backend: storageBackend(),
+    authoritative: authoritativeBackend(),
+    mode: storageMode(),
     chain: storageChain(),
-    down: Object.entries(downUntil).filter(([, until]) => until > Date.now()).map(([name]) => name),
     pinned: pinnedKeys().slice(0, 10),
     blob: 'unknown',
     kv: kvStatus(env),
@@ -356,6 +380,11 @@ export async function probeStorage(env) {
   try {
     const s = store(NS.config);
     const key = `_probe/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (cacheReadOnly) {
+      report.blob = 'read-only';
+      report.detail = `${authoritativeBackend()} is unreachable; serving the ${storageBackend()} cache read-only`;
+      return report;
+    }
     await s.set(key, 'ok', { cacheControl: null });
     const back = await s.get(key, { consistency: 'strong' });
     await s.delete(key);

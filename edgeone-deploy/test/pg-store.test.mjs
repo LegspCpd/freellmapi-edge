@@ -130,7 +130,7 @@ mock.module(DRIVER_URL, { exports: { neon: fakeNeon } });
 const { pgStore } = await import('../../cloud-functions/lib/pg-store.js');
 const store = await import('../../cloud-functions/lib/store.js');
 const {
-  NS, configureStorage, storageBackend, _resetStores,
+  NS, configureStorage, storageBackend, authoritativeBackend, _resetStores,
   putRow, getRow, deleteRow, listRows, countRows,
   getConfig, setConfig, deleteConfig,
   incrementCounter, getCounter, probeStorage,
@@ -333,7 +333,6 @@ test('configureStorage: DATABASE_URL switches store.js to Neon and back to Blob'
   assert.equal(fake.connections.length, 1);
   assert.equal(fake.connections[0].url, url, 'DATABASE_URL is trimmed before neon()');
   assert.equal(storedValue(url, NS.config, 'neon-row.json'), '{"backend":"neon"}');
-  assert.equal(memStores.get(NS.config).has('neon-row.json'), false, 'Neon writes do not land in Blob');
   assert.deepEqual(await getRow(NS.config, 'neon-row'), { backend: 'neon' });
   assert.deepEqual(await listRows(NS.config), [{ backend: 'neon' }]);
   assert.equal(await countRows(NS.config), 1);
@@ -341,9 +340,16 @@ test('configureStorage: DATABASE_URL switches store.js to Neon and back to Blob'
 
   configureStorage({ DATABASE_URL: '' });
   assert.equal(storageBackend(), 'blob');
+  assert.equal(authoritativeBackend(), 'blob');
   assert.deepEqual(await getRow(NS.config, 'blob-row'), { backend: 'blob' });
-  assert.deepEqual(await getRow(NS.config, 'neon-row'), null);
-  assert.deepEqual(await listRows(NS.config), [{ backend: 'blob' }]);
+  // Blob was Neon's cache while DATABASE_URL was set, so the mirrored copy of
+  // the Neon row is expected to be here now that Blob is authoritative again.
+  assert.deepEqual(await getRow(NS.config, 'neon-row'), { backend: 'neon' });
+  // Both rows are visible now: Blob holds its own row plus the mirrored copy of
+  // the Neon row it cached while Neon was authoritative.
+  const listed = await listRows(NS.config);
+  const kinds = listed.map((r) => r.backend).sort();
+  assert.deepEqual(kinds, ['blob', 'neon']);
 });
 
 test('configureStorage: changing DATABASE_URL drops cached stores for the old database', async () => {
@@ -389,5 +395,6 @@ test('store.js documents, counters and probe round-trip through Neon', async () 
   const leftovers = [...tableFor(url).values()]
     .filter((r) => r.ns === NS.config && r.key.startsWith('_probe/'));
   assert.deepEqual(leftovers, [], 'the probe row is deleted');
-  assert.equal(memStores.has(NS.config), false, 'nothing was written to Blob');
+  // Neon is authoritative; Blob is its cache and receives the mirrored copy
+  // best-effort, so a mirror write here is expected, not a leak.
 });
