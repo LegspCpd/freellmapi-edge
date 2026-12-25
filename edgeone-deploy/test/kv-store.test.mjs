@@ -52,40 +52,36 @@ test('kv keys are escaped into the KV alphabet and keep their prefix', () => {
   assert.ok(encodeKvKey('freellm-requests/req/2026/12/23/1.json').startsWith(prefix));
 });
 
-test('KV joins the chain as a cache, never as the record', async () => {
+test('KV is the hot store when bound; Blob is its warm mirror', async () => {
   const kv = fakeKv();
   const env = { KV: kv };
   await store.configureStorage(env);
 
-  assert.equal(store.authoritativeBackend(), 'blob', 'Blob owns the data when there is no DATABASE_URL');
-  assert.deepEqual(store.storageChain(), ['blob', 'kv']);
+  assert.equal(store.authoritativeBackend(), 'kv', 'KV carries the requests');
+  assert.deepEqual(store.storageChain(), ['kv', 'blob']);
   assert.equal(store.kvStatus(env), 'bound');
   assert.equal(store.storageMode(), 'primary');
 
-  // Writes go to the authoritative store and are mirrored into the cache.
   await store.setConfig('hello', { a: 1 }, env);
   assert.deepEqual(await store.getConfig('hello', env), { a: 1 });
-  await new Promise((r) => setTimeout(r, 20));
-  const mirrored = [...kv.data.entries()].filter(([k]) => k.includes('hello'));
-  assert.ok(mirrored.length > 0, 'the KV cache received the mirrored document');
+  const inKv = [...kv.data.entries()].filter(([k]) => k.includes('hello'));
+  assert.ok(inKv.length > 0, 'the document lives in KV');
 });
 
-test('the KV replica takes over when the authoritative store fails', async () => {
+test('Neon is never touched by the request path and stays a cold backup', async () => {
   const kv = fakeKv();
-  // DATABASE_URL points at a host that cannot be reached: Neon is authoritative
-  // and always throws, so the bounded chain promotes KV, which holds the same
-  // writes and therefore the same state.
   const env = { DATABASE_URL: 'postgresql://user:pass@127.0.0.1:1/none', KV: kv };
   await store.configureStorage(env);
-  assert.equal(store.authoritativeBackend(), 'neon');
-  assert.deepEqual(store.storageChain(), ['neon', 'blob', 'kv']);
+
+  assert.equal(store.authoritativeBackend(), 'kv');
+  assert.equal(store.coldBackend(), 'neon');
+  assert.deepEqual(store.storageChain(), ['kv', 'blob', 'neon']);
 
   await store.setConfig('snapshot', { rev: 9 }, env);
-  assert.equal(store.storageMode(), 'replica', 'writes go to the KV replica while Neon is down');
   assert.deepEqual(await store.getConfig('snapshot', env), { rev: 9 });
-  assert.equal(store.storageMode(), 'replica');
+  assert.equal(store.storageMode(), 'primary', 'the hot store answered; nothing had to fall back');
 
   const probe = await store.probeStorage(env);
-  assert.equal(probe.mode, 'replica');
   assert.equal(probe.backend, 'kv');
+  assert.equal(probe.blob, 'ok');
 });

@@ -130,7 +130,8 @@ mock.module(DRIVER_URL, { exports: { neon: fakeNeon } });
 const { pgStore } = await import('../../cloud-functions/lib/pg-store.js');
 const store = await import('../../cloud-functions/lib/store.js');
 const {
-  NS, configureStorage, storageBackend, authoritativeBackend, _resetStores,
+  NS, configureStorage, storageBackend, authoritativeBackend, coldBackend, storageChain,
+  writeToBackend, readFromBackend, _resetStores,
   putRow, getRow, deleteRow, listRows, countRows,
   getConfig, setConfig, deleteConfig,
   incrementCounter, getCounter, probeStorage,
@@ -320,32 +321,31 @@ test('configureStorage: no DATABASE_URL selects Blob', async () => {
   assert.equal(storageBackend(), 'blob');
 });
 
-test('configureStorage: DATABASE_URL switches store.js to Neon and back to Blob', async () => {
+test('DATABASE_URL makes Neon the cold backup while Blob stays the hot store', async () => {
   const url = freshUrl();
   configureStorage({});
   await putRow(NS.config, 'blob-row', { backend: 'blob' });
 
   configureStorage({ DATABASE_URL: `  ${url}  ` });
-  assert.equal(storageBackend(), 'neon');
-  assert.equal(fake.connections.length, 0, 'no connection until storage is used');
+  assert.equal(storageBackend(), 'blob', 'requests stay on the edge store');
+  assert.deepEqual(storageChain(), ['blob', 'neon']);
+  assert.equal(coldBackend(), 'neon');
+  assert.equal(fake.connections.length, 0, 'no Neon connection until the backup job runs');
 
-  await putRow(NS.config, 'neon-row', { backend: 'neon' });
+  // A normal write never touches Neon: that is what kept burning the quota.
+  await putRow(NS.config, 'hot-row', { backend: 'hot' });
+  assert.equal(fake.connections.length, 0, 'the request path does not talk to Neon');
+  assert.deepEqual(await getRow(NS.config, 'hot-row'), { backend: 'hot' });
+
+  // The backup job writes the Neon copy explicitly.
+  await writeToBackend('neon', NS.config, 'hot-row.json', { backend: 'hot' });
   assert.equal(fake.connections.length, 1);
   assert.equal(fake.connections[0].url, url, 'DATABASE_URL is trimmed before neon()');
-  assert.equal(storedValue(url, NS.config, 'neon-row.json'), '{"backend":"neon"}');
-  assert.deepEqual(await getRow(NS.config, 'neon-row'), { backend: 'neon' });
-  assert.deepEqual(await listRows(NS.config), [{ backend: 'neon' }]);
-  assert.equal(await countRows(NS.config), 1);
-  assert.deepEqual(await getRow(NS.config, 'blob-row'), null, 'Blob rows are not visible through Neon');
+  assert.equal(storedValue(url, NS.config, 'hot-row.json'), '{"backend":"hot"}');
 
   configureStorage({ DATABASE_URL: '' });
-  assert.equal(storageBackend(), 'blob');
-  assert.equal(authoritativeBackend(), 'blob');
-  assert.deepEqual(await getRow(NS.config, 'blob-row'), { backend: 'blob' });
-  // The replica is KV, not Blob: Neon's writes are not copied into Blob, so
-  // its rows stay invisible once Blob is authoritative again.
-  assert.deepEqual(await getRow(NS.config, 'neon-row'), null);
-  assert.deepEqual(await listRows(NS.config), [{ backend: 'blob' }]);
+  assert.equal(coldBackend(), null);
+  assert.deepEqual(storageChain(), ['blob']);
 });
 
 test('configureStorage: changing DATABASE_URL drops cached stores for the old database', async () => {
@@ -353,14 +353,14 @@ test('configureStorage: changing DATABASE_URL drops cached stores for the old da
   const urlB = freshUrl();
 
   configureStorage({ DATABASE_URL: urlA });
-  await putRow(NS.state, 'switch', { n: 1 });
+  await writeToBackend('neon', NS.state, 'switch.json', { n: 1 });
   assert.equal(storedValue(urlA, NS.state, 'switch.json'), '{"n":1}');
 
   configureStorage({ DATABASE_URL: urlB });
-  assert.equal(storageBackend(), 'neon');
-  assert.equal(await getRow(NS.state, 'switch'), null, 'the new database starts empty');
+  assert.equal(coldBackend(), 'neon');
+  assert.equal(await readFromBackend('neon', NS.state, 'switch'), null, 'the new database starts empty');
 
-  await putRow(NS.state, 'switch', { n: 2 });
+  await writeToBackend('neon', NS.state, 'switch.json', { n: 2 });
   assert.equal(storedValue(urlB, NS.state, 'switch.json'), '{"n":2}');
   assert.equal(storedValue(urlA, NS.state, 'switch.json'), '{"n":1}');
 
@@ -368,7 +368,7 @@ test('configureStorage: changing DATABASE_URL drops cached stores for the old da
   assert.deepEqual(urls, [urlA, urlB].sort());
 });
 
-test('store.js documents, counters and probe round-trip through Neon', async () => {
+test('store.js documents, counters and probe round-trip through the hot store', async () => {
   const url = freshUrl();
   const env = { DATABASE_URL: url };
   configureStorage(env);
@@ -381,16 +381,12 @@ test('store.js documents, counters and probe round-trip through Neon', async () 
   assert.equal(await incrementCounter('hits', 2), 2);
   assert.equal(await incrementCounter('hits'), 3);
   assert.equal(await getCounter('hits'), 3);
-  assert.equal(storedValue(url, NS.state, 'counter/hits'), '3');
+  assert.equal(fake.connections.length, 0, 'none of that touched Neon');
 
   assert.equal(await deleteRow(NS.state, 'missing'), undefined);
 
   const report = await probeStorage(env);
-  assert.equal(report.backend, 'neon');
+  assert.equal(report.backend, 'blob');
   assert.equal(report.blob, 'ok');
-  const leftovers = [...tableFor(url).values()]
-    .filter((r) => r.ns === NS.config && r.key.startsWith('_probe/'));
-  assert.deepEqual(leftovers, [], 'the probe row is deleted');
-  // Neon is authoritative; Blob is its cache and receives the mirrored copy
-  // best-effort, so a mirror write here is expected, not a leak.
+  assert.equal(fake.connections.length, 0, 'the probe stays on the hot store too');
 });

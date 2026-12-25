@@ -43,7 +43,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDb } from './sqlite.js';
 import { handleViaExpress } from './express-bridge.js';
-import { getConfig, setConfig, storageBackend, authoritativeBackend, readFromBackend } from './store.js';
+import { getConfig, setConfig, storageBackend, authoritativeBackend, readFromBackend, writeToBackend, copyBackends, coldBackend } from './store.js';
+import { mergeImageInto } from './snapshot-merge.js';
 import { loginPassword } from './auth.js';
 
 const SNAPSHOT_KEY = 'db/snapshot';
@@ -59,6 +60,9 @@ let rev = 0;
 let baseRev = 0;      // rev of the image we last persisted
 let lostUpdates = 0;  // detected lost-update count (never silent)
 let provisionedToken = null;
+/** The sql.js database opened by boot(), kept so a merge can spread the image
+ *  before the runtime object exists. */
+let bootedDb = null;
 /** True when this isolate hydrated from a replica because the authoritative
  *  store was unreachable: writes then stay on the replica until the primary is
  *  proven to hold nothing newer. */
@@ -234,6 +238,31 @@ async function importOriginalApp() {
   throw new Error(`the ported original backend could not be loaded — ${failures.join('; ')}`);
 }
 
+/** Write the in-memory image to every backend, so KV, Blob and the Neon backup
+ *  hold the same state. Used after a boot merge and by the backup job. */
+export async function spreadSnapshot(env) {
+  if (!runtime && !bootedDb) return false;
+  const db = runtime ? runtime.db : bootedDb;
+  if (!db) return false;
+  const bytes = db.export();
+  const doc = {
+    b64: Buffer.from(bytes).toString('base64'),
+    rev: baseRev,
+    bytes: bytes.length,
+    at: new Date().toISOString(),
+  };
+  let wrote = 0;
+  for (const backend of copyBackends()) {
+    try {
+      await writeToBackend(backend, 'freellm-config', snapshotKey(), doc);
+      wrote += 1;
+    } catch (err) {
+      console.warn(`[legacy] could not spread the snapshot to ${backend}: ${err?.message || err}`);
+    }
+  }
+  return wrote;
+}
+
 /** Load a saved SQLite image, or create the schema from scratch. */
 async function boot(env) {
   const t0 = Date.now();
@@ -248,22 +277,52 @@ async function boot(env) {
   // then flush that empty schema back over the operator's data. Only a null
   // answer means "this deployment has never been written"; a thrown error is
   // surfaced so the request fails instead of destroying state.
-  let image = null;
-  let savedRev = 0;
-  const snap = await getConfig(snapshotKey(), env);
-  if (snap && typeof snap.b64 === 'string' && snap.b64.length) {
-    image = Buffer.from(snap.b64, 'base64');
-    savedRev = Number(snap.rev) || 0;
+  // Hydrate from every copy that answers, newest first, then MERGE the rest in:
+  // a restored Neon backup and newer local rows in KV/Blob must not overwrite
+  // each other — rows that exist on only one side are kept.
+  const copies = [];
+  for (const backend of copyBackends()) {
+    try {
+      const snap = await readFromBackend(backend, 'freellm-config', snapshotKey());
+      if (snap && typeof snap.b64 === 'string' && snap.b64.length) {
+        copies.push({ backend, rev: Number(snap.rev) || 0, b64: snap.b64, at: snap.at || null });
+      }
+    } catch (err) {
+      console.warn(`[legacy] could not read the snapshot from ${backend}: ${err?.message || err}`);
+    }
   }
-
-  // If the image came from a replica (the authoritative store was failing),
-  // remember it: flushing that state back to the primary could overwrite data
-  // the primary still holds, so the writer reconciles first.
-  primarySuspect = storageBackend() !== authoritativeBackend();
+  copies.sort((a, b) => b.rev - a.rev);
+  const baseCopy = copies[0] || null;
+  let image = baseCopy ? Buffer.from(baseCopy.b64, 'base64') : null;
+  let savedRev = baseCopy ? baseCopy.rev : 0;
 
   const db = await openDb(image ? new Uint8Array(image) : undefined);
+  bootedDb = db;
   rev = savedRev;
   baseRev = savedRev;
+  primarySuspect = false;
+
+  if (copies.length > 1) {
+    let added = 0;
+    for (const copy of copies.slice(1)) {
+      try {
+        const result = mergeImageInto(db.raw, new Uint8Array(Buffer.from(copy.b64, 'base64')), db.raw.constructor);
+        if (result.merged) added += result.added;
+      } catch (err) {
+        console.warn(`[legacy] merge from ${copy.backend} failed: ${err?.message || err}`);
+      }
+    }
+    if (added > 0) {
+      // The merged result is the new truth everywhere; bump the rev so the
+      // next boot sees it as the newest copy.
+      savedRev += 1;
+      rev = savedRev;
+      baseRev = savedRev;
+      dirty = true;
+      console.log(`[legacy] merged ${added} row(s) from ${copies.length - 1} other copy(ies) into the ${baseCopy.backend} base`);
+      await spreadSnapshot(env);
+    }
+  }
 
   // Every SQLite write flips `dirty`. SQLite tells us, instead of this module
   // guessing from the HTTP method (a GET can write: session pruning, cooldown
@@ -428,6 +487,7 @@ export async function handleOriginal(request, env, ctx, token, { injectCredentia
  * Called from ctx.waitUntil after a request.
  */
 const JOBS = [
+  { name: 'snapshot-sync', everyMs: 10 * 60_000, run: (rt) => spreadSnapshot(rt.env || {}) },
   { name: 'health', everyMs: 5 * 60_000, run: (rt) => rt.original.checkAllKeys({}) },
   { name: 'cooldown-probe', everyMs: 60_000, run: (rt) => rt.original.runCooldownProbePass() },
   { name: 'model-probe', everyMs: 5 * 60_000, run: (rt) => rt.original.runModelProbePass() },

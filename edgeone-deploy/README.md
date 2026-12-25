@@ -177,29 +177,33 @@ cd client && npm test                                                           
 
 注意：以后 `node scripts/sync-upstream.mjs` 合并上游时，上游会把这些被删掉的路径**重新带回来**，需要按提示丢弃（`git checkout --ours` / `git rm -r`）。这是主动精简与"零冲突跟随上游"之间的取舍。
 
-## 存储：一个权威库 + 两个缓存
+## 存储：边缘热路径 + Neon 冷备份
 
 ```
-DATABASE_URL 有值  →  Neon 是权威库，Blob 与 KV 缓存它
-DATABASE_URL 为空  →  Blob 是权威库，KV 缓存它
+KV（绑定了 KV 命名空间）或 Blob  →  热路径：所有读写都走这里
+另一份边缘存储               →  暖备：热路径故障时接管，写入镜像一份
+Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路径完全不碰
 ```
 
-规则很简单，也很关键：
+为什么这样：Neon 免费额度是按"计算时间 + 数据传输"算的，之前每个请求都读一次整库快照、写一次快照，几天就把额度打满并导致 402 → 整站不可用。现在**普通请求一次 Neon 都不碰**（实测 `fake.connections.length === 0` 的用例守着这条），Neon 只由 `snapshot-sync` 任务每 10 分钟写一份，相当于异地冷备。
 
-- **写只写权威库**，写成功后**尽力**镜像一份到缓存（Blob / KV）。
-- **读先读权威库**；权威库**报错**时才读缓存，并进入 **`cache-read-only`** 模式：只读、不再接受写入，直到权威库恢复。
-- 缓存**永远不接收写入**。这一点是上次 Neon 额度爆掉把库回滚到旧副本的直接原因，所以现在写死在代码里（并有测试守着）。
+### 恢复与合并（不会互相覆盖）
 
-`GET /healthz?deep=1` 一眼看清当前状态：
+启动时会把 **KV、Blob、Neon 三份快照都读出来**，取 rev 最新的那份当基底，其余按**主键并集合并**：
+
+- 只在一侧存在的行（比如你恢复到 Neon 的 9 个 key，或之后在仪表盘新加的 key）→ **都保留**；
+- 两侧都有同一主键 → 保留基底那份（不覆盖你后来的修改）；
+- 没有主键的表 → 以基底为准（无法安全去重）；
+- 合并发生后立刻把结果**写回三份**（KV / Blob / Neon 各一份），并 bump rev。
+
+实现见 `cloud-functions/lib/snapshot-merge.js`，`test/snapshot-merge.test.mjs` 覆盖了并集、冲突、无主键表、坏镜像四种情况。
+
+`GET /healthz?deep=1` 可以看当前各角色：
 
 ```json
-{"ok":true,"kv":"not-bound","kvProbe":{"error":"no KV binding visible"},
- "storage":{"backend":"neon","authoritative":"neon","mode":"primary",
-            "chain":["neon","blob"],"blob":"ok","pinned":[]}}
+{"kv":"bound","storage":{"authoritative":"kv","mode":"primary",
+ "chain":["kv","blob","neon"],"blob":"ok"}}
 ```
-
-- `mode: cache-read-only` = 权威库挂了，正在用缓存顶着，写入会被拒绝（返回错误而不是"假成功"）。
-- `kvProbe` 说明 KV 绑定为什么没被用上（`no KV binding visible` / `binding present but unusable`）。
 
 ## 已知限制
 

@@ -16,20 +16,19 @@
  *   freellm-sessions    → dashboard sessions
  *   freellm-users       → dashboard users
  *
- * One store is AUTHORITATIVE, one is a REPLICA, the rest are read caches:
+ * Requests never touch Neon: the HOT edge store carries the traffic, Neon is a
+ * cold backup that is synced on a schedule and merged at boot.
  *
- *   DATABASE_URL set  → Neon is authoritative, KV is its replica, Blob caches.
- *   no DATABASE_URL   → Blob is authoritative, KV is its replica.
+ *   hot  : KV when the namespace is bound, otherwise Blob.
+ *   warm : the other edge store (Blob when KV is hot) — the same data, one hop
+ *          further away, used when the hot store throws.
+ *   cold : Neon (when DATABASE_URL is set). Read only to merge at boot, and
+ *          written only by the backup job, so the Neon quota is not spent on
+ *          ordinary requests.
  *
- * Writes go to the authoritative store first and are then written to the
- * replica as well, so the replica holds the SAME state rather than an older
- * copy. When the authoritative store throws (Neon out of quota answers 402,
- * say), the replica takes over: reads AND writes continue there, and the next
- * successful write to the primary carries that state back. Only when both are
- * down does the deployment fall back to read-only cached reads.
- *
- * `/healthz?deep=1` reports the authoritative backend, the mode
- * (`primary`, `replica` or `cache-read-only`) and the KV probe's diagnosis.
+ * Writes go to the hot store and are mirrored into the warm one. A read that
+ * the hot store cannot answer falls through to the warm store and then to the
+ * cold copy, read-only. `/healthz?deep=1` reports all of it.
  */
 
 import { getStore } from '@edgeone/pages-blob';
@@ -78,25 +77,30 @@ export async function configureStorage(env, context) {
   }
 }
 
-/** The store that owns the data. */
+/** The hot edge store: KV when bound, Blob otherwise. */
 export function authoritativeBackend() {
-  return activeDbUrl ? 'neon' : 'blob';
+  return kvReady ? 'kv' : 'blob';
 }
 
-/** Every backend this deployment can reach, authoritative first. */
+/** The cold backup, when Neon is configured. */
+export function coldBackend() {
+  return activeDbUrl ? 'neon' : null;
+}
+
+/** Every backend this deployment can reach, hot first. */
 export function storageChain() {
   const chain = [authoritativeBackend()];
-  if (authoritativeBackend() !== 'blob') chain.push('blob');
-  if (kvReady) chain.push('kv');
+  if (kvReady) chain.push('blob');
+  if (activeDbUrl) chain.push('neon');
   return chain;
 }
 
-/** The backend serving right now: the authoritative store, the replica while
- *  it is unavailable, or a cache in the read-only fallback. */
+/** The backend serving right now: the hot store, or a fallback while it is
+ *  down. */
 export function storageBackend() {
   if (mode === 'primary') return authoritativeBackend();
-  if (mode === 'replica' && kvReady) return 'kv';
-  return storageChain()[1] || 'blob';
+  const fallback = storageChain()[1];
+  return fallback || 'blob';
 }
 
 /** 'primary', 'replica' or 'cache-read-only'. */
@@ -104,17 +108,18 @@ export function storageMode() {
   return mode;
 }
 
-/** Keys currently answered from a cache instead of the primary. */
+/** Keys currently answered from a fallback instead of the hot store. */
 export function pinnedKeys() {
-  return [...cacheServed].map((key) => ({ key, backend: 'cache' }));
+  return [...cacheServed].map((key) => ({ key, backend: 'fallback' }));
 }
 
-/** Read-only caches, tried after the authoritative store and the replica. */
+/** Backends tried, in order, when a read cannot be answered by the hot store. */
 function cacheBackends() {
   const auth = authoritativeBackend();
   const caches = [];
-  if (auth !== 'blob') caches.push('blob');
-  if (kvReady && auth !== 'kv') caches.push('kv');
+  if (auth === 'kv') caches.push('blob');
+  if (auth === 'blob' && kvReady) caches.push('kv');
+  if (activeDbUrl) caches.push('neon');
   return caches;
 }
 
@@ -143,7 +148,7 @@ async function mirror(ns, backend, method, args) {
  *  last resort for reads. */
 function store(ns) {
   const auth = () => authoritativeBackend();
-  const replica = () => (kvReady ? 'kv' : null);
+  const replica = () => (authoritativeBackend() === 'kv' ? 'blob' : (kvReady ? 'kv' : null));
   const readCaches = () => cacheBackends();
 
   const read = async (method, args) => {
@@ -190,17 +195,18 @@ function store(ns) {
     try {
       const value = await implFor(auth(), ns)[method](...args);
       mode = 'primary';
-      const rep = replica();
-      if (rep) await mirror(ns, rep, method, args);
+      const warm = replica();
+      if (warm) await mirror(ns, warm, method, args);
       return value;
     } catch (err) {
-      // The primary is down: the replica takes over so the deployment keeps
-      // working, and its state is carried back by the next primary write.
-      const rep = replica();
-      if (rep) {
-        const value = await implFor(rep, ns)[method](...args);
+      // The hot store is down: the warm edge store takes over so the
+      // deployment keeps working. Neon is never written on the request path —
+      // the backup job syncs it.
+      const warm = replica();
+      if (warm) {
+        const value = await implFor(warm, ns)[method](...args);
         mode = 'replica';
-        console.warn(`[store] ${auth()} rejected ${ns}.${method} (${err && err.message ? err.message : err}); wrote to the ${rep} replica instead`);
+        console.warn(`[store] ${auth()} rejected ${ns}.${method} (${err && err.message ? err.message : err}); wrote to the ${warm} store instead`);
         return value;
       }
       mode = 'cache-read-only';
@@ -247,6 +253,17 @@ function resolveKv(env) {
  *  ask the authoritative store directly whether it is back, and what it holds. */
 export async function readFromBackend(backend, ns, key) {
   return implFor(backend, ns).get(key, { type: 'json', consistency: 'strong' });
+}
+
+/** Write one document to ONE backend, no failover — the cold-sync job and the
+ *  boot merge use this to put the same image everywhere. */
+export async function writeToBackend(backend, ns, key, value) {
+  await implFor(backend, ns).setJSON(key, value);
+}
+
+/** Every backend that holds a copy of the data, hot first. */
+export function copyBackends() {
+  return storageChain();
 }
 
 /** Why the KV binding was accepted or rejected (for /healthz?deep=1). */
