@@ -1,4 +1,10 @@
 // @vitest-environment jsdom
+//
+// The EdgeOne port's Premium page has no paid offer: the deployment is fully
+// unlocked (the gateway answers /api/premium with a lifetime entitlement) and
+// the only thing left is activating a licence key the operator already owns.
+// Upstream's offers-based suite is replaced by these two checks.
+
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -12,53 +18,50 @@ const api = vi.mocked(apiFetch)
 
 let root: Root
 let container: HTMLDivElement
+
 beforeAll(() => { (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true })
 beforeEach(() => { api.mockReset(); container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container) })
 afterEach(() => { act(() => root.unmount()); container.remove() })
 
-const free = {
-  hasKey: false, maskedKey: null, license: null, siteUrl: 'https://freellmapi.co',
+const unlocked = {
+  hasKey: false,
+  maskedKey: null,
+  license: { valid: true, plan: 'lifetime', status: 'active', expiresAt: null, checkedAtMs: 0 },
+  siteUrl: '',
   catalog: { baseUrl: '', appliedVersion: '2026.12.24', appliedTier: 'monthly', lastSyncMs: null, lastError: null },
 }
-const license = { valid: true, plan: 'lifetime', status: 'active', expiresAt: null, checkedAtMs: 0 }
 
-async function mount(status: object, lead: () => Promise<unknown>) {
-  api.mockImplementation(((path: string) => (path === '/api/premium/lead' ? lead() : Promise.resolve(status))) as never)
+const licensed = {
+  ...unlocked,
+  hasKey: true,
+  maskedKey: 'fla_abcd…1234',
+  license: { valid: true, plan: 'annual', status: 'active', expiresAt: '2027-12-01T00:00:00.000Z', checkedAtMs: 0 },
+}
+
+async function mount(status: object) {
+  api.mockImplementation(((path: string) => {
+    if (path === '/api/premium') return Promise.resolve(status)
+    return Promise.resolve({ ok: true })
+  }) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   act(() => root.render(
-    <QueryClientProvider client={client}><I18nProvider initialLocale="en"><PremiumPage /></I18nProvider></QueryClientProvider>
+    <QueryClientProvider client={client}><I18nProvider initialLocale="en"><PremiumPage /></I18nProvider></QueryClientProvider>,
   ))
-  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+  for (let i = 0; i < 5; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
 }
-const offer = () => container.querySelector('section[aria-labelledby="premium-offer"]')
 
-it('puts the offer first for a free install, with the number and a link that names its source', async () => {
-  await mount(free, async () => ({ newModels: 1331 }))
-  expect(container.querySelector('section')).toBe(offer())
-  expect(offer()!.textContent).toContain('1,331')
-  expect(offer()!.textContent).toContain('your own provider keys')
-  expect(offer()!.querySelector('a')!.getAttribute('href'))
-    .toBe('https://freellmapi.co/pricing?utm_source=dashboard&utm_medium=premium_page&utm_campaign=premium')
+it('shows no paid offer and no pricing link on an unlocked install', async () => {
+  await mount(unlocked)
+  expect(container.querySelector('section[aria-labelledby="premium-offer"]')).toBeNull()
+  const links = [...container.querySelectorAll('a')].map((a) => a.getAttribute('href') ?? '')
+  expect(links.some((href) => /pricing|manage\.html/i.test(href))).toBe(false)
+  // The licence-key form is still there — it is how an owned key reaches the
+  // upstream license service.
+  expect(container.querySelector('form')).not.toBeNull()
 })
 
-it.each([
-  ['unknown', async () => ({ newModels: null })],
-  ['zero', async () => ({ newModels: 0 })],
-  ['failed', async () => { throw new Error('offline') }],
-])('leaves the number out when it is %s, and keeps the offer', async (_name, lead) => {
-  await mount(free, lead)
-  expect(offer()).not.toBeNull()
-  expect(offer()!.textContent).not.toContain('not in the free catalog yet')
-  expect(offer()!.querySelector('a')).not.toBeNull()
-})
-
-it('shows the offer again when the key is no longer valid', async () => {
-  await mount({ ...free, hasKey: true, maskedKey: 'fla_…', license: { ...license, valid: false, reason: 'expired' } }, async () => ({ newModels: 5 }))
-  expect(offer()).not.toBeNull()
-})
-
-it('shows no offer and asks for no number with a valid license', async () => {
-  await mount({ ...free, hasKey: true, maskedKey: 'fla_…', license }, async () => ({ newModels: 5 }))
-  expect(offer()).toBeNull()
-  expect(api).not.toHaveBeenCalledWith('/api/premium/lead')
+it('shows the active licence instead of the form once a key is in place', async () => {
+  await mount(licensed)
+  expect(container.querySelector('form')).toBeNull()
+  expect(container.textContent).toContain('fla_abcd…1234')
 })
