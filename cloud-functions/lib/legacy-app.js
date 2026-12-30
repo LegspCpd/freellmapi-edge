@@ -62,6 +62,8 @@ let lostUpdates = 0;  // detected lost-update count (never silent)
 let provisionedToken = null;
 /** Boot's verdict on the provider-secret encryption key (diagnostics only). */
 let encryptionInfo = null;
+/** What boot read and merged, for the same diagnostics. */
+let bootInfo = null;
 /** The sql.js database opened by boot(), kept so a merge can spread the image
  *  before the runtime object exists. */
 let bootedDb = null;
@@ -142,18 +144,6 @@ function opensSecret(keyHex, row) {
   }
 }
 
-/** True/false when `keyHex` does/does not open the first stored provider
- *  secret; null when the database holds no secret to check. */
-function opensStoredSecrets(keyHex, db) {
-  let row;
-  try {
-    row = db.prepare(
-      'SELECT encrypted_key AS encrypted, iv, auth_tag FROM api_keys WHERE length(encrypted_key) > 0 LIMIT 1',
-    ).get();
-  } catch { return null; }
-  return opensSecret(keyHex, row);
-}
-
 /** The encryption-key values a saved image carries in its settings table. */
 function imageKeyCandidates(b64, Database) {
   const out = [];
@@ -180,6 +170,7 @@ function imageKeyCandidates(b64, Database) {
  *  losing .encryption-key does on the original. */
 async function resolveEncryptionKey(env, db, copies = []) {
   const candidates = [];
+  const errors = [];
   const add = (source, value) => {
     const key = hexKey(value);
     if (key && !candidates.some((c) => c.key === key)) candidates.push({ source, key });
@@ -190,7 +181,9 @@ async function resolveEncryptionKey(env, db, copies = []) {
     const configValue = await getConfig('auth/encryption-key', env);
     add('config', configValue);
     for (const backend of copyBackends()) {
-      try { add(`${backend}:config`, await readFromBackend(backend, 'freellm-config', 'auth/encryption-key')); } catch { /* unreachable copy */ }
+      try { add(`${backend}:config`, await readFromBackend(backend, 'freellm-config', 'auth/encryption-key')); } catch (err) {
+        errors.push({ source: `${backend}:config`, error: String(err?.message || err) });
+      }
     }
     for (const copy of copies) {
       for (const value of imageKeyCandidates(copy.b64, db.raw.constructor)) add(`${copy.backend}:image`, value);
@@ -200,12 +193,18 @@ async function resolveEncryptionKey(env, db, copies = []) {
     }
   }
 
+  let rows = [];
+  try {
+    rows = db.prepare("SELECT encrypted_key AS encrypted, iv, auth_tag FROM api_keys WHERE length(encrypted_key) > 0").all();
+  } catch { /* no api_keys table yet */ }
+
   const report = candidates.map((candidate) => ({
     source: candidate.source,
     fingerprint: keyFingerprint(candidate.key),
-    opens: opensStoredSecrets(candidate.key, db),
+    opens: rows.filter((row) => opensSecret(candidate.key, row) === true).length,
   }));
-  let chosen = candidates.find((candidate) => opensStoredSecrets(candidate.key, db) === true) || null;
+  let chosen = report.find((r) => r.opens > 0) || null;
+  if (chosen) chosen = candidates.find((c) => c.source === chosen.source);
   if (!chosen) chosen = candidates[0] || null;
   let generated = false;
   if (!chosen) {
@@ -216,22 +215,17 @@ async function resolveEncryptionKey(env, db, copies = []) {
   const configValue = hexKey(await getConfig('auth/encryption-key', env));
   if (configValue !== chosen.key) await setConfig('auth/encryption-key', chosen.key, env);
 
-  let stored = 0;
-  let opened = 0;
-  try {
-    const rows = db.prepare("SELECT encrypted_key AS encrypted, iv, auth_tag FROM api_keys WHERE length(encrypted_key) > 0").all();
-    stored = rows.length;
-    opened = rows.filter((row) => opensSecret(chosen.key, row) === true).length;
-  } catch { /* no api_keys table yet */ }
+  const opened = rows.filter((row) => opensSecret(chosen.key, row) === true).length;
   encryptionInfo = {
     chosen: { source: chosen.source, fingerprint: keyFingerprint(chosen.key) },
     generated,
     candidates: report,
-    stored_secrets: stored,
+    errors,
+    stored_secrets: rows.length,
     opened_secrets: opened,
   };
-  if (stored > 0 && opened < stored) {
-    console.error(`[legacy] the encryption key (${encryptionInfo.chosen.source}, ${encryptionInfo.chosen.fingerprint}) opens ${opened}/${stored} stored provider secrets; candidates tried: ${report.map((r) => `${r.source}=${r.fingerprint}:${r.opens}`).join(', ')}`);
+  if (rows.length > 0 && opened < rows.length) {
+    console.error(`[legacy] the encryption key (${encryptionInfo.chosen.source}, ${encryptionInfo.chosen.fingerprint}) opens ${opened}/${rows.length} stored provider secrets; candidates tried: ${report.map((r) => `${r.source}=${r.fingerprint}:${r.opens}`).join(', ')}${errors.length ? `; read errors: ${errors.map((e) => `${e.source} (${e.error})`).join(', ')}` : ''}`);
   }
   return chosen.key;
 }
@@ -240,7 +234,7 @@ async function resolveEncryptionKey(env, db, copies = []) {
  *  is returned — only sources, fingerprints and decrypt counts. */
 export async function encryptionDiagnostics(env) {
   await ensureRuntime(env);
-  return encryptionInfo || { state: 'unknown' };
+  return { ...(encryptionInfo || { state: 'unknown' }), boot: bootInfo };
 }
 
 /**
@@ -391,6 +385,7 @@ async function boot(env) {
   // a restored Neon backup and newer local rows in KV/Blob must not overwrite
   // each other — rows that exist on only one side are kept.
   const copies = [];
+  const readErrors = [];
   for (const backend of copyBackends()) {
     try {
       const snap = await readFromBackend(backend, 'freellm-config', snapshotKey());
@@ -398,6 +393,7 @@ async function boot(env) {
         copies.push({ backend, rev: Number(snap.rev) || 0, b64: snap.b64, at: snap.at || null });
       }
     } catch (err) {
+      readErrors.push({ backend, error: String(err?.message || err) });
       console.warn(`[legacy] could not read the snapshot from ${backend}: ${err?.message || err}`);
     }
   }
@@ -412,6 +408,7 @@ async function boot(env) {
   baseRev = savedRev;
   primarySuspect = false;
 
+  let mergedRows = 0;
   if (copies.length > 1) {
     let added = 0;
     for (const copy of copies.slice(1)) {
@@ -422,6 +419,7 @@ async function boot(env) {
         console.warn(`[legacy] merge from ${copy.backend} failed: ${err?.message || err}`);
       }
     }
+    mergedRows = added;
     if (added > 0) {
       // The merged result is the new truth everywhere; bump the rev so the
       // next boot sees it as the newest copy.
@@ -433,6 +431,13 @@ async function boot(env) {
       await spreadSnapshot(env);
     }
   }
+
+  bootInfo = {
+    copies: copies.map((c) => ({ backend: c.backend, rev: c.rev, at: c.at })),
+    base: baseCopy ? baseCopy.backend : null,
+    merged_rows: mergedRows,
+    read_errors: readErrors,
+  };
 
   // The key is resolved against the MERGED image: whichever copy supplied the
   // provider rows may not be the copy that supplied the config document.
@@ -718,6 +723,7 @@ export async function _resetRuntime() {
   lostUpdates = 0;
   provisionedToken = null;
   encryptionInfo = null;
+  bootInfo = null;
 }
 
 /** Test hook: force the next request to persist. */
