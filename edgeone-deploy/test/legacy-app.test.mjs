@@ -335,6 +335,12 @@ test('a config document that lost the encryption key does not orphan the stored 
   assert.notEqual(row.maskedKey, '[decrypt failed]', 'the stored secret opens with the recovered key');
   assert.match(row.maskedKey, /^gsk_\.\.\.1234$/);
   assert.equal(await getConfig('auth/encryption-key', env), originalKey, 'the config document is repaired');
+
+  const diag = await call('GET', '/api/diagnostics/encryption', { env });
+  assert.equal(diag.status, 200, JSON.stringify(diag.json));
+  assert.equal(diag.json.stored_secrets, 1);
+  assert.equal(diag.json.opened_secrets, 1, 'boot reports the recovered key opens every stored secret');
+  assert.ok(!JSON.stringify(diag.json).includes(originalKey), 'no key material in diagnostics');
 });
 
 // ------------------------------------------------------ bodyless statuses
