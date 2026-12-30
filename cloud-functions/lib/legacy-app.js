@@ -114,21 +114,85 @@ function applyEnv(env, encryptionKey) {
   if (!process.env.NODE_ENV || process.env.NODE_ENV === '') process.env.NODE_ENV = 'production';
 }
 
+/** A 64-hex AES key, or null when the value is not one. */
+function hexKey(value) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  return /^[0-9a-fA-F]{64}$/.test(s) ? s : null;
+}
+
+/** True/false when `keyHex` does/does not open the first stored provider
+ *  secret; null when the database holds no secret to check. Same AES-256-GCM
+ *  layout as the original (server/src/lib/crypto.ts). */
+function opensStoredSecrets(keyHex, db) {
+  let row;
+  try {
+    row = db.prepare(
+      'SELECT encrypted_key AS encrypted, iv, auth_tag FROM api_keys WHERE length(encrypted_key) > 0 LIMIT 1',
+    ).get();
+  } catch { return null; }
+  if (!row || !row.encrypted || !row.iv || !row.auth_tag) return null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(keyHex, 'hex'), Buffer.from(row.iv, 'hex'), { authTagLength: 16 });
+    decipher.setAuthTag(Buffer.from(row.auth_tag, 'hex'));
+    decipher.update(row.encrypted, 'hex', 'utf8');
+    decipher.final('utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The encryption-key values a saved image carries in its settings table. */
+function imageKeyCandidates(b64, Database) {
+  const out = [];
+  let image;
+  try {
+    image = new Database(new Uint8Array(Buffer.from(b64, 'base64')));
+    const rows = image.exec("SELECT value FROM settings WHERE key IN ('edge_encryption_key', 'encryption_key')");
+    for (const row of rows[0]?.values ?? []) out.push(row[0]);
+  } catch { /* unreadable image: no candidates from it */ }
+  finally { try { image?.close(); } catch { /* ignore */ } }
+  return out;
+}
+
 /** A durable AES key for provider secrets.
  *
  *  The original writes its dev key next to the DB file; there is no file
  *  here, and an ephemeral key would make stored provider secrets
- *  undecryptable on the next cold start. So the key is generated once and
- *  kept beside the database image. Losing it loses the secrets, exactly as
+ *  undecryptable on the next cold start. So the key is kept in the config
+ *  document, and the merged image is probed to pick the candidate that
+ *  actually opens the stored provider keys: the hot store can switch (Neon to
+ *  KV, a restored backup, a fresh binding), and a config document that does
+ *  not travel with the rows would silently turn every key into
+ *  "[decrypt failed]". Losing every candidate loses the secrets, exactly as
  *  losing .encryption-key does on the original. */
-async function resolveEncryptionKey(env) {
-  const fromEnv = env && env.ENCRYPTION_KEY ? String(env.ENCRYPTION_KEY).trim() : '';
-  if (/^[0-9a-fA-F]{64}$/.test(fromEnv)) return fromEnv;
-  const existing = await getConfig('auth/encryption-key', env);
-  if (typeof existing === 'string' && /^[0-9a-fA-F]{64}$/.test(existing)) return existing;
-  const fresh = crypto.randomBytes(32).toString('hex');
-  await setConfig('auth/encryption-key', fresh, env);
-  return fresh;
+async function resolveEncryptionKey(env, db, copies = []) {
+  const fromEnv = hexKey(env && env.ENCRYPTION_KEY);
+  if (fromEnv) return fromEnv;
+  const candidates = [];
+  const add = (value) => {
+    const key = hexKey(value);
+    if (key && !candidates.includes(key)) candidates.push(key);
+  };
+  const configValue = await getConfig('auth/encryption-key', env);
+  add(configValue);
+  for (const backend of copyBackends()) {
+    try { add(await readFromBackend(backend, 'freellm-config', 'auth/encryption-key')); } catch { /* unreachable copy */ }
+  }
+  for (const copy of copies) {
+    for (const value of imageKeyCandidates(copy.b64, db.raw.constructor)) add(value);
+  }
+  for (const key of ['edge_encryption_key', 'encryption_key']) {
+    try { add(db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value); } catch { /* no settings table yet */ }
+  }
+  let chosen = candidates.find((candidate) => opensStoredSecrets(candidate, db) === true) || null;
+  if (!chosen) chosen = candidates[0] || null;
+  if (!chosen) {
+    chosen = crypto.randomBytes(32).toString('hex');
+    console.warn('[legacy] no stored encryption key found; generated a new one for this deployment');
+  }
+  if (hexKey(configValue) !== chosen) await setConfig('auth/encryption-key', chosen, env);
+  return chosen;
 }
 
 /**
@@ -267,8 +331,6 @@ export async function spreadSnapshot(env) {
 async function boot(env) {
   const t0 = Date.now();
   const original = await importOriginalApp();
-  const encryptionKey = await resolveEncryptionKey(env);
-  applyEnv(env, encryptionKey);
 
   // Hydrate first so a fresh isolate does not re-run 64 migrations.
   //
@@ -324,6 +386,11 @@ async function boot(env) {
     }
   }
 
+  // The key is resolved against the MERGED image: whichever copy supplied the
+  // provider rows may not be the copy that supplied the config document.
+  const encryptionKey = await resolveEncryptionKey(env, db, copies);
+  applyEnv(env, encryptionKey);
+
   // Every SQLite write flips `dirty`. SQLite tells us, instead of this module
   // guessing from the HTTP method (a GET can write: session pruning, cooldown
   // cleanup, cache load).
@@ -345,6 +412,19 @@ async function boot(env) {
     dirty = false; // initDb's writes are the schema we just created
   } else {
     if (!original.isEncryptionKeyInitialized()) original.initEncryptionKey(db);
+  }
+
+  // Carry the key inside the image as well as in the config document, so a
+  // snapshot restored from Neon (or a boot whose hot store starts empty)
+  // still opens the provider keys it holds.
+  try {
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'edge_encryption_key'").get();
+    if (!row || row.value !== encryptionKey) {
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('edge_encryption_key', ?)").run(encryptionKey);
+      dirty = true;
+    }
+  } catch (err) {
+    console.warn(`[legacy] could not record the encryption key with the image: ${err?.message || err}`);
   }
 
   const cfg = { ...original.loadConfig(), serveStaticAssets: false, clientDist: null, dbPath: ':memory:' };

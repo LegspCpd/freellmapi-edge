@@ -198,6 +198,14 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 
 实现见 `cloud-functions/lib/snapshot-merge.js`，`test/snapshot-merge.test.mjs` 覆盖了并集、冲突、无主键表、坏镜像四种情况。
 
+### 加密密钥跟着数据走
+
+上游用一把 AES-256-GCM 密钥（`ENCRYPTION_KEY`，64 位 hex）加密各平台的 API key。这里这把密钥除了存在 `freellm-config` 的 `auth/encryption-key` 文档里，还会写进数据库镜像自己的 `settings` 表（`edge_encryption_key`）：
+
+- 启动时会把**每个后端（KV / Blob / Neon）的配置文档**和**每份镜像里的 settings**都当成候选，拿 `api_keys` 的第一行密文逐个试解，能解开的才用，并把配置文档修回这把密钥；
+- 所以热存储换了一份（Neon → KV、换了新的 KV 绑定、只从 Neon 备份恢复）也不会让已存的 provider key 变成 `[decrypt failed]`；
+- 面板环境变量里显式配了 `ENCRYPTION_KEY` 时以它为准（上游语义）。
+
 `GET /healthz?deep=1` 可以看当前各角色：
 
 ```json
@@ -214,7 +222,7 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 ## 验证
 
 ```bash
-# 单元测试（54 个）
+# 单元测试（68 个）
 cd edgeone-deploy
 node --experimental-test-module-mocks --test test/dashboard.test.mjs test/gateway.test.mjs test/legacy-app.test.mjs test/pg-store.test.mjs
 

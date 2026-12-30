@@ -41,3 +41,6 @@ monetization/
 
 # EdgeOne CLI build scratch (routes.json, function bundles) written into cwd.
 /.edgeone/
+
+# Local tool caches and scratch files
+.cache/

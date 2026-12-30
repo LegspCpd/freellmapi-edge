@@ -311,6 +311,32 @@ test('the database image persists to the store and survives an isolate restart',
   assert.equal(rt.db.prepare("SELECT COUNT(*) AS n FROM models WHERE model_id = 'probe/echo'").get().n, 1);
 });
 
+// -------------------------------------------------- encryption key recovery
+
+test('a config document that lost the encryption key does not orphan the stored keys', async () => {
+  await resetAll();
+  const env = makeEnv();
+  const created = await call('POST', '/api/keys', { env, body: { platform: 'groq', key: 'gsk_edge_secret_1234', label: 'survives' } });
+  assert.equal(created.status, 201);
+
+  const { getConfig } = await import('../../cloud-functions/lib/store.js');
+  const originalKey = await getConfig('auth/encryption-key', env);
+  assert.match(originalKey, /^[0-9a-f]{64}$/);
+
+  // The hot store changed under us: the config document now holds a key that
+  // never encrypted the provider rows (a fresh boot of an empty store writes
+  // one), while the snapshot image still carries the rows.
+  await setConfig('auth/encryption-key', 'f'.repeat(64), env);
+  await legacy._resetRuntime();
+
+  const list = await call('GET', '/api/keys', { env });
+  const row = list.json.find((k) => k.label === 'survives');
+  assert.ok(row, 'the key row is still listed');
+  assert.notEqual(row.maskedKey, '[decrypt failed]', 'the stored secret opens with the recovered key');
+  assert.match(row.maskedKey, /^gsk_\.\.\.1234$/);
+  assert.equal(await getConfig('auth/encryption-key', env), originalKey, 'the config document is repaired');
+});
+
 // ------------------------------------------------------ bodyless statuses
 
 test('a 204 from the original reaches the client as a 204, not a hang', async () => {
