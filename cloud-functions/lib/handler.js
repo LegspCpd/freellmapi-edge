@@ -41,7 +41,7 @@ import {
   incrementCounter, getCounter, probeStorage, kvStatus, kvDiagnostics, configureStorage,
 } from './store.js';
 import * as api from './api.js';
-import { handleOriginal, runtimeStatus, scheduleDueTasks, encryptionDiagnostics } from './legacy-app.js';
+import { handleOriginal, runtimeStatus, scheduleDueTasks, encryptionDiagnostics, storageInventory } from './legacy-app.js';
 
 const SESSION_SECRET_KEY = 'auth/session-secret';
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -587,6 +587,9 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
     // never the key itself. Answers why stored keys read as "[decrypt failed]".
     return ok(await encryptionDiagnostics(env));
   }
+  if (path === '/api/diagnostics/storage' && method === 'GET') {
+    return ok(await storageInventory(env));
+  }
 
   if (path === '/api/token/rotate' && method === 'POST') {
     // Rotates the dashboard session key: every issued JWT stops verifying, so
@@ -705,6 +708,7 @@ export function isGatewayOwned(path, _method) {
   if (path === '/api/token/rotate') return true;
   if (path === '/api/premium') return true;
   if (path === '/api/diagnostics/encryption') return true;
+  if (path === '/api/diagnostics/storage') return true;
   if (path.startsWith('/api/auth/')) return true;
   return false;
 }

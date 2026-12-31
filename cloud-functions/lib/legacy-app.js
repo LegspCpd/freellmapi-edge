@@ -43,7 +43,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDb } from './sqlite.js';
 import { handleViaExpress } from './express-bridge.js';
-import { getConfig, setConfig, storageBackend, authoritativeBackend, readFromBackend, writeToBackend, copyBackends, coldBackend } from './store.js';
+import { getConfig, setConfig, storageBackend, authoritativeBackend, readFromBackend, writeToBackend, copyBackends, coldBackend, listFromBackend, listKvKeys } from './store.js';
 import { mergeImageInto } from './snapshot-merge.js';
 import { loginPassword } from './auth.js';
 
@@ -235,6 +235,29 @@ async function resolveEncryptionKey(env, db, copies = []) {
 export async function encryptionDiagnostics(env) {
   await ensureRuntime(env);
   return { ...(encryptionInfo || { state: 'unknown' }), boot: bootInfo };
+}
+
+/** Key names held per backend for the namespaces that carry operator state.
+ *  Names only — no values — so an operator can see what each copy still has
+ *  (and whether an older copy of the data is sitting in one of them). */
+export async function storageInventory(env) {
+  await ensureRuntime(env);
+  const namespaces = ['freellm-config', 'freellm-keys', 'freellm-state'];
+  const out = { chain: copyBackends(), backends: {}, kv_cache: await listKvKeys(env, 'cfg:') };
+  for (const backend of copyBackends()) {
+    const entry = {};
+    for (const ns of namespaces) {
+      try {
+        const listed = await listFromBackend(backend, ns, { limit: 1000 });
+        const keys = (listed?.blobs || listed?.keys || []).map((k) => (typeof k === 'string' ? k : k.key)).filter(Boolean);
+        if (keys.length) entry[ns] = keys.slice(0, 60);
+      } catch (err) {
+        entry[ns] = { error: String(err?.message || err).slice(0, 200) };
+      }
+    }
+    out.backends[backend] = entry;
+  }
+  return out;
 }
 
 /**

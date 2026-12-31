@@ -266,6 +266,24 @@ export function copyBackends() {
   return storageChain();
 }
 
+/** List the keys one namespace holds in ONE backend, with no failover. */
+export async function listFromBackend(backend, ns, opts = {}) {
+  return implFor(backend, ns).list(opts);
+}
+
+/** List keys straight out of the KV binding (the `cfg:` cache lives there
+ *  outside the namespaced rows). Empty when no KV binding is usable. */
+export async function listKvKeys(env, prefix = '') {
+  const kv = kvReady ? null : resolveKv(env);
+  if (!kv || typeof kv.list !== 'function') return { keys: [], error: 'no KV binding' };
+  try {
+    const result = await kv.list({ prefix, limit: 1000 });
+    return { keys: (result?.keys || result?.blobs || []).map((k) => (typeof k === 'string' ? k : k.key || k.name || '')), error: null };
+  } catch (err) {
+    return { keys: [], error: String(err?.message || err) };
+  }
+}
+
 /** Why the KV binding was accepted or rejected (for /healthz?deep=1). */
 export function kvDiagnostics() {
   return kvDetail;
