@@ -52,6 +52,12 @@ const SNAPSHOT_KEY = 'db/snapshot';
 const SCHEMA_VERSION = 1;
 const OPERATOR_EMAIL = 'operator@edgeone';
 const JOB_STATE_KEY = 'jobs/last-run';
+/** Where the Neon cold-backup sync records its progress. */
+const NEON_SYNC_KEY = 'jobs/neon-sync';
+/** A restored Neon backup is pulled at most this often (it costs Neon quota). */
+const NEON_PULL_EVERY_MS = 60 * 60_000;
+/** After a failed Neon write, wait this long before trying again. */
+const NEON_RETRY_AFTER_ERROR_MS = 60 * 60_000;
 
 let runtime = null;
 let bootPromise = null;
@@ -257,6 +263,7 @@ export async function storageInventory(env) {
     }
     out.backends[backend] = entry;
   }
+  out.neon_sync = await getConfig(NEON_SYNC_KEY, env);
   return out;
 }
 
@@ -381,15 +388,88 @@ export async function spreadSnapshot(env) {
     at: new Date().toISOString(),
   };
   let wrote = 0;
+  let coldWrote = false;
   for (const backend of copyBackends()) {
     try {
       await writeToBackend(backend, 'freellm-config', snapshotKey(), doc);
       wrote += 1;
+      if (backend === coldBackend()) coldWrote = true;
     } catch (err) {
       console.warn(`[legacy] could not spread the snapshot to ${backend}: ${err?.message || err}`);
     }
   }
+  if (coldWrote) {
+    const state = (await getConfig(NEON_SYNC_KEY, env)) || {};
+    await setConfig(NEON_SYNC_KEY, { ...state, rev: baseRev, at: new Date().toISOString() }, env);
+  }
   return wrote;
+}
+
+/** Keep the Neon cold backup in step without spending its quota.
+ *
+ *  Neon is a COLD backup: boot reads the edge copies and never touches Neon
+ *  while they exist (a whole-image read on every cold start is exactly what
+ *  exhausts the free tier). This job runs when due:
+ *
+ *   - PULL: at most hourly, read Neon's snapshot and merge rows that exist only
+ *     there (a restored Neon backup lands without overwriting newer local rows);
+ *   - PUSH: only when the image changed since the last push, and backed off for
+ *     an hour after a failed write (e.g. quota exhausted).
+ */
+export async function syncColdBackup(env) {
+  const cold = coldBackend();
+  if (!cold) return { skipped: 'no-cold-backend' };
+  const db = runtime ? runtime.db : bootedDb;
+  if (!db) return { skipped: 'no-db' };
+  const state = { ...((await getConfig(NEON_SYNC_KEY, env)) || {}) };
+  const now = Date.now();
+  let pulled = 0;
+  if (!state.lastPullMs || now - Number(state.lastPullMs) >= NEON_PULL_EVERY_MS) {
+    state.lastPullMs = now;
+    try {
+      const remote = await readFromBackend(cold, 'freellm-config', snapshotKey());
+      delete state.lastPullError;
+      if (remote && typeof remote.b64 === 'string' && remote.b64.length) {
+        const result = mergeImageInto(db.raw, new Uint8Array(Buffer.from(remote.b64, 'base64')), db.raw.constructor);
+        if (result.merged && result.added > 0) pulled = result.added;
+      }
+    } catch (err) {
+      state.lastPullError = String(err?.message || err).slice(0, 200);
+    }
+  }
+  if (pulled > 0) {
+    baseRev += 1;
+    rev = baseRev;
+    dirty = true;
+    console.log(`[legacy] merged ${pulled} row(s) from the ${cold} backup`);
+  }
+  if (dirty) await flush(env);
+  let pushed = false;
+  const backoff = state.lastPushError && now - Number(state.lastPushAttemptMs || 0) < NEON_RETRY_AFTER_ERROR_MS;
+  if (!backoff && baseRev > 0 && state.rev !== baseRev) {
+    state.lastPushAttemptMs = now;
+    try {
+      const bytes = db.export();
+      await writeToBackend(cold, 'freellm-config', snapshotKey(), {
+        b64: Buffer.from(bytes).toString('base64'),
+        rev: baseRev,
+        bytes: bytes.length,
+        at: new Date().toISOString(),
+      });
+      state.rev = baseRev;
+      delete state.lastPushError;
+      pushed = true;
+    } catch (err) {
+      state.lastPushError = String(err?.message || err).slice(0, 200);
+    }
+  }
+  state.at = new Date().toISOString();
+  await setConfig(NEON_SYNC_KEY, state, env);
+  return {
+    pulled, pushed, rev: baseRev,
+    ...(state.lastPullError ? { pullError: state.lastPullError } : {}),
+    ...(state.lastPushError ? { pushError: state.lastPushError } : {}),
+  };
 }
 
 /** Load a saved SQLite image, or create the schema from scratch. */
@@ -409,7 +489,7 @@ async function boot(env) {
   // each other — rows that exist on only one side are kept.
   const copies = [];
   const readErrors = [];
-  for (const backend of copyBackends()) {
+  const readSnapshot = async (backend) => {
     try {
       const snap = await readFromBackend(backend, 'freellm-config', snapshotKey());
       if (snap && typeof snap.b64 === 'string' && snap.b64.length) {
@@ -419,7 +499,16 @@ async function boot(env) {
       readErrors.push({ backend, error: String(err?.message || err) });
       console.warn(`[legacy] could not read the snapshot from ${backend}: ${err?.message || err}`);
     }
+  };
+  // The edge copies answer boot. Neon is read only when neither edge copy has
+  // an image (first boot after a wipe): a whole-image Neon read on every cold
+  // start is what exhausted the free tier, and the sync job pulls a restored
+  // Neon backup hourly anyway.
+  for (const backend of copyBackends()) {
+    if (backend === coldBackend()) continue;
+    await readSnapshot(backend);
   }
+  if (copies.length === 0 && coldBackend()) await readSnapshot(coldBackend());
   copies.sort((a, b) => b.rev - a.rev);
   const baseCopy = copies[0] || null;
   let image = baseCopy ? Buffer.from(baseCopy.b64, 'base64') : null;
@@ -643,7 +732,7 @@ export async function handleOriginal(request, env, ctx, token, { injectCredentia
  * Called from ctx.waitUntil after a request.
  */
 const JOBS = [
-  { name: 'snapshot-sync', everyMs: 10 * 60_000, run: (rt) => spreadSnapshot(rt.env || {}) },
+  { name: 'snapshot-sync', everyMs: 10 * 60_000, run: (rt) => syncColdBackup(rt.env || {}) },
   { name: 'health', everyMs: 5 * 60_000, run: (rt) => rt.original.checkAllKeys({}) },
   { name: 'cooldown-probe', everyMs: 60_000, run: (rt) => rt.original.runCooldownProbePass() },
   { name: 'model-probe', everyMs: 5 * 60_000, run: (rt) => rt.original.runModelProbePass() },

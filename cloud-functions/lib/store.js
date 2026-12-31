@@ -274,7 +274,7 @@ export async function listFromBackend(backend, ns, opts = {}) {
 /** List keys straight out of the KV binding (the `cfg:` cache lives there
  *  outside the namespaced rows). Empty when no KV binding is usable. */
 export async function listKvKeys(env, prefix = '') {
-  const kv = kvReady ? null : resolveKv(env);
+  const kv = kvReady || resolveKv(env);
   if (!kv || typeof kv.list !== 'function') return { keys: [], error: 'no KV binding' };
   try {
     const result = await kv.list({ prefix, limit: 1000 });

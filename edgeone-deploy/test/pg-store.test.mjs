@@ -368,6 +368,60 @@ test('configureStorage: changing DATABASE_URL drops cached stores for the old da
   assert.deepEqual(urls, [urlA, urlB].sort());
 });
 
+test('the Neon backup job pushes only on change, skips while unchanged, and pulls a restored backup', async () => {
+  const url = freshUrl();
+  const env = { DATABASE_URL: url, EDGEONE_TOKEN_SECRET: 'a'.repeat(64), NO_PROXY: '127.0.0.1,localhost' };
+  configureStorage(env);
+  const legacy = await import('../../cloud-functions/lib/legacy-app.js');
+  const { openDb } = await import('../../cloud-functions/lib/sqlite.js');
+  await legacy._resetRuntime();
+  try {
+    await legacy.ensureRuntime(env);
+    const snapshotKey = 'db/snapshot:v1';
+
+    // First run: the boot image (with the recorded encryption key) is pushed,
+    // and the pull timestamp is recorded.
+    const first = await legacy.syncColdBackup(env);
+    assert.equal(first.pushed, true);
+    const pushed = JSON.parse(storedValue(url, 'freellm-config', snapshotKey));
+    assert.equal(pushed.rev, first.rev);
+    assert.ok(pushed.b64.length > 1000);
+    const stateAfterFirst = await getConfig('jobs/neon-sync', env);
+    assert.ok(stateAfterFirst.lastPullMs > 0, 'the pull timestamp is recorded');
+
+    // Nothing changed since: no Neon write, no extra pull inside the hour.
+    const queriesBefore = fake.connections[0].queries.length;
+    const second = await legacy.syncColdBackup(env);
+    assert.equal(second.pushed, false);
+    assert.equal(fake.connections[0].queries.length, queriesBefore, 'an unchanged image costs no Neon query');
+
+    // A local change is pushed, with the same rev the edge stores carry.
+    legacy._markDirty();
+    const third = await legacy.syncColdBackup(env);
+    assert.equal(third.pushed, true);
+    assert.equal(JSON.parse(storedValue(url, 'freellm-config', snapshotKey)).rev, third.rev);
+
+    // A restored Neon backup (rows only it has) merges in on the next pull
+    // without dropping the local row added after the restore.
+    const rt = await legacy.ensureRuntime(env);
+    rt.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('local_row', 'kept')").run();
+    const copy = await openDb(rt.db.export());
+    copy.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('restored_row', 'from-neon')").run();
+    await writeToBackend('neon', 'freellm-config', snapshotKey, {
+      b64: Buffer.from(copy.export()).toString('base64'), rev: 9, bytes: 0, at: new Date().toISOString(),
+    });
+    await setConfig('jobs/neon-sync', { ...(await getConfig('jobs/neon-sync', env)), lastPullMs: 0 }, env);
+
+    const fourth = await legacy.syncColdBackup(env);
+    assert.equal(fourth.pulled, 1);
+    assert.equal(rt.db.prepare("SELECT value FROM settings WHERE key = 'restored_row'").get().value, 'from-neon');
+    assert.equal(rt.db.prepare("SELECT value FROM settings WHERE key = 'local_row'").get().value, 'kept');
+    assert.equal(fourth.pushed, true, 'the merged image goes back to Neon');
+  } finally {
+    await legacy._resetRuntime();
+  }
+});
+
 test('store.js documents, counters and probe round-trip through the hot store', async () => {
   const url = freshUrl();
   const env = { DATABASE_URL: url };

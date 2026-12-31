@@ -185,7 +185,14 @@ KV（绑定了 KV 命名空间）或 Blob  →  热路径：所有读写都走�
 Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路径完全不碰
 ```
 
-为什么这样：Neon 免费额度是按"计算时间 + 数据传输"算的，之前每个请求都读一次整库快照、写一次快照，几天就把额度打满并导致 402 → 整站不可用。现在**普通请求一次 Neon 都不碰**（实测 `fake.connections.length === 0` 的用例守着这条），Neon 只由 `snapshot-sync` 任务每 10 分钟写一份，相当于异地冷备。
+为什么这样：Neon 免费额度是按"计算时间 + 数据传输"算的，之前每个请求都读一次整库快照、写一次快照，几天就把额度打满并导致 402 → 整站不可用。现在**普通请求一次 Neon 都不碰**（实测 `fake.connections.length === 0` 的用例守着这条）。
+
+`snapshot-sync` 任务（每 10 分钟到期）对 Neon 的用量也是有边界的：
+
+- **启动不读 Neon**：只要 KV / Blob 任意一份有镜像，冷启动就只用边缘副本（每次冷启动读一遍整库快照正是把免费额度烧光的原因）；只有两份边缘存储都空（清空后第一次启动）才从 Neon 恢复；
+- **拉取（pull）最多每小时一次**：读 Neon 的镜像，把只存在于 Neon 的行按主键并集合并进来（恢复的 Neon 备份会在下一次任务里落地，且不会覆盖本地更新的行）；
+- **推送（push）只在镜像变化时发生**：rev 没变就不写；写失败（比如 402）后退避 1 小时再试；
+- 进度记在 `freellm-config` 的 `jobs/neon-sync` 文档里（`rev` / `lastPullMs` / `lastPullError` / `lastPushError`），`GET /api/diagnostics/storage` 可以直接看。
 
 ### 恢复与合并（不会互相覆盖）
 
@@ -206,6 +213,11 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 - 所以热存储换了一份（Neon → KV、换了新的 KV 绑定、只从 Neon 备份恢复）也不会让已存的 provider key 变成 `[decrypt failed]`；
 - 面板环境变量里显式配了 `ENCRYPTION_KEY` 时以它为准（上游语义）。
 
+### 诊断接口（需要登录会话）
+
+- `GET /api/diagnostics/encryption`：provider key 加密密钥这次启动用了哪个候选（来源 + 指纹）、每个候选能解开几条密文、`stored_secrets` / `opened_secrets`，以及启动时读了哪些副本、以哪份为基底、合并了多少行、哪个后端读失败（不返回任何密钥明文）；
+- `GET /api/diagnostics/storage`：每个后端在 `freellm-config` / `freellm-keys` / `freellm-state` 里有哪些 key（只有名字，没有值）、KV 的 `cfg:` 缓存，以及 `jobs/neon-sync` 的同步进度。
+
 `GET /healthz?deep=1` 可以看当前各角色：
 
 ```json
@@ -222,7 +234,7 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 ## 验证
 
 ```bash
-# 单元测试（68 个）
+# 单元测试（69 个）
 cd edgeone-deploy
 node --experimental-test-module-mocks --test test/dashboard.test.mjs test/gateway.test.mjs test/legacy-app.test.mjs test/pg-store.test.mjs
 
