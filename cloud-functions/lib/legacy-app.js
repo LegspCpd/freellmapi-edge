@@ -233,12 +233,13 @@ async function resolveEncryptionKey(env, db, copies = []) {
   } catch { /* no api_keys table yet */ }
   const opensCount = (keyHex) => rows.filter((row) => opensSecret(keyHex, row) === true).length;
 
-  // Only when the edge candidates do not open every stored secret (a key
+  // Only when none of the edge candidates opens a single stored secret (a key
   // mismatch — e.g. a database restored from Neon alone) does boot spend one
-  // small query on the cold backup's config document. A healthy boot reads
-  // the edge stores and nothing else.
+  // small query on the cold backup's config document. A boot whose key opens
+  // the rows it has reads the edge stores and nothing else; a few orphaned
+  // rows from a key that no longer exists do not justify touching Neon.
   let best = candidates.find((candidate) => opensCount(candidate.key) > 0) || null;
-  if (!fromEnv && cold && opensCount(best ? best.key : '') < rows.length) {
+  if (!fromEnv && cold && rows.length > 0 && !best) {
     try {
       const coldKey = hexKey(await readFromBackend(cold, 'freellm-config', 'auth/encryption-key'));
       if (coldKey && !candidates.some((c) => c.key === coldKey)) {
