@@ -213,6 +213,10 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 - 所以热存储换了一份（Neon → KV、换了新的 KV 绑定、只从 Neon 备份恢复）也不会让已存的 provider key 变成 `[decrypt failed]`；
 - 面板环境变量里显式配了 `ENCRYPTION_KEY` 时以它为准（上游语义）。
 
+### 旧镜像的迁移
+
+每次冷启动都会走一遍上游自己的 `initDb`（`runMigrationsSync('up')`），而不只是新库：老版本写下的镜像因此会自动补上后来新增的表/列（例如 `routing_tiers`、`api_keys.daily_request_cap`），不会出现"镜像能读、但新代码查的表不存在"（`fusion`/`auto` 报 500）。迁移是幂等的，已应用的会跳过。
+
 ### 诊断接口（需要登录会话）
 
 - `GET /api/diagnostics/encryption`：provider key 加密密钥这次启动用了哪个候选（来源 + 指纹）、每个候选能解开几条密文、`stored_secrets` / `opened_secrets`，以及启动时读了哪些副本、以哪份为基底、合并了多少行、哪个后端读失败（不返回任何密钥明文）；
@@ -234,7 +238,7 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 ## 验证
 
 ```bash
-# 单元测试（69 个）
+# 单元测试（70 个）
 cd edgeone-deploy
 node --experimental-test-module-mocks --test test/dashboard.test.mjs test/gateway.test.mjs test/legacy-app.test.mjs test/pg-store.test.mjs
 

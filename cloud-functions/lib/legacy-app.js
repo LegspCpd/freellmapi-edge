@@ -617,14 +617,13 @@ async function boot(env) {
   const isFresh = !db.prepare(
     "SELECT name FROM sqlite_master WHERE type='table' AND name='migrations'",
   ).get();
-  if (isFresh) {
-    // initDb() is the original's own boot path: migrations, the fresh-install
-    // marker, model pricing, the encryption key and the key-mismatch probe.
-    original.initDb(':memory:', { factory: () => db, ensureDir: false });
-    dirty = false; // initDb's writes are the schema we just created
-  } else {
-    if (!original.isEncryptionKeyInitialized()) original.initEncryptionKey(db);
-  }
+  // initDb() is the original's own boot path: pending migrations, the
+  // fresh-install marker, model pricing, the encryption key and the
+  // key-mismatch probe. It runs on EVERY boot, not only a fresh image — a
+  // snapshot written by an older release otherwise never receives the tables
+  // newer code queries (e.g. routing_tiers), and auto/fusion then answer 500.
+  original.initDb(':memory:', { factory: () => db, ensureDir: false });
+  if (isFresh) dirty = false; // initDb's writes are the schema we just created
 
   // Carry the key inside the image as well as in the config document, so a
   // snapshot restored from Neon (or a boot whose hot store starts empty)

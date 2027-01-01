@@ -311,6 +311,31 @@ test('the database image persists to the store and survives an isolate restart',
   assert.equal(rt.db.prepare("SELECT COUNT(*) AS n FROM models WHERE model_id = 'probe/echo'").get().n, 1);
 });
 
+// ---------------------------------------------------------- schema upgrades
+
+test('an image written by an older release receives the newer migrations at boot', async () => {
+  await resetAll();
+  const env = makeEnv();
+  await call('GET', '/api/keys', { env }); // boots and persists an image
+  await legacy._resetRuntime();
+
+  const { getConfig, setConfig } = await import('../../cloud-functions/lib/store.js');
+  const snap = await getConfig('db/snapshot:v1', env);
+  assert.ok(snap && snap.b64, 'snapshot written');
+  const old = await openDb(new Uint8Array(Buffer.from(snap.b64, 'base64')));
+  assert.ok(old.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='routing_tiers'").get());
+  old.exec('DROP TABLE routing_tiers');
+  old.exec("DELETE FROM migrations WHERE filename LIKE '%routing_tiers%'");
+  await setConfig('db/snapshot:v1', { ...snap, b64: Buffer.from(old.export()).toString('base64') }, env);
+
+  const rt = await legacy.ensureRuntime(env);
+  assert.equal(rt.fresh, false, 'restored from the older image');
+  assert.ok(
+    rt.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='routing_tiers'").get(),
+    'the missing table was created by the boot migrations',
+  );
+});
+
 // -------------------------------------------------- encryption key recovery
 
 test('a config document that lost the encryption key does not orphan the stored keys', async () => {
