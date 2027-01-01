@@ -41,7 +41,7 @@ import {
   incrementCounter, getCounter, probeStorage, kvStatus, kvDiagnostics, configureStorage,
 } from './store.js';
 import * as api from './api.js';
-import { handleOriginal, runtimeStatus, scheduleDueTasks, encryptionDiagnostics, storageInventory } from './legacy-app.js';
+import { handleOriginal, runtimeStatus, scheduleDueTasks, encryptionDiagnostics, encryptionLive, storageInventory } from './legacy-app.js';
 
 const SESSION_SECRET_KEY = 'auth/session-secret';
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -585,7 +585,7 @@ async function handleDashboardApi(request, env, path, method, ctx, resolved) {
   if (path === '/api/diagnostics/encryption' && method === 'GET') {
     // Sources, fingerprints and decrypt counts for the provider-secret key —
     // never the key itself. Answers why stored keys read as "[decrypt failed]".
-    return ok(await encryptionDiagnostics(env));
+    return ok({ ...(await encryptionDiagnostics(env)), live: await encryptionLive(env) });
   }
   if (path === '/api/diagnostics/storage' && method === 'GET') {
     return ok(await storageInventory(env));

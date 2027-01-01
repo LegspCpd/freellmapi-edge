@@ -236,11 +236,58 @@ async function resolveEncryptionKey(env, db, copies = []) {
   return chosen.key;
 }
 
+/** How many stored provider secrets `keyHex` opens right now. */
+function countOpened(keyHex, db) {
+  try {
+    const rows = db.prepare("SELECT encrypted_key AS encrypted, iv, auth_tag FROM api_keys WHERE length(encrypted_key) > 0").all();
+    return rows.filter((row) => opensSecret(keyHex, row) === true).length;
+  } catch { return 0; }
+}
+
 /** What boot decided about the provider-secret encryption key. No key material
  *  is returned — only sources, fingerprints and decrypt counts. */
 export async function encryptionDiagnostics(env) {
   await ensureRuntime(env);
   return { ...(encryptionInfo || { state: 'unknown' }), boot: bootInfo };
+}
+
+/** Live view for diagnostics: the key rows inside the merged database and, when
+ *  the cold backup is readable, the candidates its image carries. Read on
+ *  demand only — boot never pulls the Neon image while an edge copy exists. */
+export async function encryptionLive(env) {
+  await ensureRuntime(env);
+  const db = runtime ? runtime.db : bootedDb;
+  const out = { db_rows: [], cold: null };
+  if (!db) return out;
+  for (const key of ['edge_encryption_key', 'encryption_key']) {
+    try {
+      const hex = hexKey(db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value);
+      if (hex) out.db_rows.push({ key, fingerprint: keyFingerprint(hex), opens: countOpened(hex, db) });
+    } catch { /* no settings table */ }
+  }
+  const cold = coldBackend();
+  if (!cold) return out;
+  try {
+    const snap = await readFromBackend(cold, 'freellm-config', snapshotKey());
+    if (snap && typeof snap.b64 === 'string' && snap.b64.length) {
+      const candidates = [];
+      for (const value of imageKeyCandidates(snap.b64, db.raw.constructor)) {
+        const hex = hexKey(value);
+        if (hex) candidates.push({ fingerprint: keyFingerprint(hex), opens: countOpened(hex, db) });
+      }
+      out.cold = {
+        rev: Number(snap.rev) || 0,
+        at: snap.at || null,
+        bytes: Math.round((snap.b64.length * 3) / 4),
+        key_candidates: candidates,
+      };
+    } else {
+      out.cold = { state: 'no-snapshot' };
+    }
+  } catch (err) {
+    out.cold = { error: String(err?.message || err).slice(0, 200) };
+  }
+  return out;
 }
 
 /** Key names held per backend for the namespaces that carry operator state.
