@@ -385,17 +385,31 @@ test('the Neon backup job pushes only on change, skips while unchanged, and pull
     assert.equal(first.pushed, true);
     const pushed = JSON.parse(storedValue(url, 'freellm-config', snapshotKey));
     assert.equal(pushed.rev, first.rev);
+    assert.equal(pushed.gz, 1, 'the cold backup stores the image gzip-compressed');
     assert.ok(pushed.b64.length > 1000);
     const stateAfterFirst = await getConfig('jobs/neon-sync', env);
-    assert.ok(stateAfterFirst.lastPullMs > 0, 'the pull timestamp is recorded');
+    assert.ok(stateAfterFirst.lastMetaCheckMs > 0, 'the meta check is recorded');
+    assert.equal(stateAfterFirst.rev, first.rev, 'the pushed rev is recorded');
+    assert.equal(JSON.parse(storedValue(url, 'freellm-config', 'db/snapshot-meta')).rev, first.rev);
 
-    // Nothing changed since: no Neon write, no extra pull inside the hour.
+    // Nothing changed since: the job costs one tiny meta read — no image read,
+    // no write.
     const queriesBefore = fake.connections[0].queries.length;
     const second = await legacy.syncColdBackup(env);
     assert.equal(second.pushed, false);
-    assert.equal(fake.connections[0].queries.length, queriesBefore, 'an unchanged image costs no Neon query');
+    assert.equal(second.external, false);
+    const extra = fake.connections[0].queries.slice(queriesBefore);
+    assert.equal(extra.length, 1, 'an unchanged backup costs exactly one small query');
+    assert.deepEqual(extra[0].params, ['freellm-config', 'db/snapshot-meta']);
+    assert.equal(extra[0].text.startsWith('SELECT'), true);
 
-    // A local change is pushed, with the same rev the edge stores carry.
+    // A cold start with an edge copy on hand never queries Neon at all.
+    await legacy._resetRuntime();
+    await legacy.ensureRuntime(env);
+    assert.equal(fake.connections[0].queries.length, queriesBefore + 1, 'boot answers from the edge copy');
+
+    // A local change is pushed at the next hourly slot, with the edge rev.
+    await setConfig('jobs/neon-sync', { ...(await getConfig('jobs/neon-sync', env)), lastPushMs: 0 }, env);
     legacy._markDirty();
     const third = await legacy.syncColdBackup(env);
     assert.equal(third.pushed, true);
@@ -410,9 +424,11 @@ test('the Neon backup job pushes only on change, skips while unchanged, and pull
     await writeToBackend('neon', 'freellm-config', snapshotKey, {
       b64: Buffer.from(copy.export()).toString('base64'), rev: 9, bytes: 0, at: new Date().toISOString(),
     });
-    await setConfig('jobs/neon-sync', { ...(await getConfig('jobs/neon-sync', env)), lastPullMs: 0 }, env);
+    await writeToBackend('neon', 'freellm-config', 'db/snapshot-meta', { rev: 9, at: new Date().toISOString() });
+    await setConfig('jobs/neon-sync', { ...(await getConfig('jobs/neon-sync', env)), lastPushMs: 0 }, env);
 
     const fourth = await legacy.syncColdBackup(env);
+    assert.equal(fourth.external, true, 'a replaced backup is detected from its meta');
     assert.equal(fourth.pulled, 1);
     assert.equal(rt.db.prepare("SELECT value FROM settings WHERE key = 'restored_row'").get().value, 'from-neon');
     assert.equal(rt.db.prepare("SELECT value FROM settings WHERE key = 'local_row'").get().value, 'kept');

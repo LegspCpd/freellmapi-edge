@@ -39,6 +39,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import { openDb } from './sqlite.js';
@@ -54,8 +55,12 @@ const OPERATOR_EMAIL = 'operator@edgeone';
 const JOB_STATE_KEY = 'jobs/last-run';
 /** Where the Neon cold-backup sync records its progress. */
 const NEON_SYNC_KEY = 'jobs/neon-sync';
-/** A restored Neon backup is pulled at most this often (it costs Neon quota). */
-const NEON_PULL_EVERY_MS = 60 * 60_000;
+/** Tiny document beside the cold snapshot: its rev, so the job can tell in one
+ *  small query whether the backup changed (restored, swapped) since the last
+ *  push, instead of reading the whole image. */
+const COLD_META_KEY = 'db/snapshot-meta';
+/** The cold backup is pushed at most this often, and only when it changed. */
+const NEON_PUSH_EVERY_MS = 60 * 60_000;
 /** After a failed Neon write, wait this long before trying again. */
 const NEON_RETRY_AFTER_ERROR_MS = 60 * 60_000;
 
@@ -150,12 +155,33 @@ function opensSecret(keyHex, row) {
   }
 }
 
+/** The bytes a snapshot document holds: gzip-compressed (what the cold backup
+ *  stores now) or plain base64 (older documents). Null when there is no image. */
+function snapshotBytes(doc) {
+  if (!doc || typeof doc.b64 !== 'string' || !doc.b64.length) return null;
+  const raw = Buffer.from(doc.b64, 'base64');
+  return doc.gz ? zlib.gunzipSync(raw) : raw;
+}
+
+/** The document written to an edge store (plain base64: read on every cold
+ *  start, no gunzip on the hot path). */
+function snapshotDoc(bytes, rev) {
+  return { b64: Buffer.from(bytes).toString('base64'), rev, bytes: bytes.length, at: new Date().toISOString() };
+}
+
+/** The document written to the cold backup: the image is a database dump, so
+ *  gzip shrinks it several times over and the quota pays for the bytes. */
+function coldSnapshotDoc(bytes, rev) {
+  const packed = zlib.gzipSync(Buffer.from(bytes));
+  return { gz: 1, b64: packed.toString('base64'), rev, bytes: bytes.length, at: new Date().toISOString() };
+}
+
 /** The encryption-key values a saved image carries in its settings table. */
-function imageKeyCandidates(b64, Database) {
+function imageKeyCandidates(bytes, Database) {
   const out = [];
   let image;
   try {
-    image = new Database(new Uint8Array(Buffer.from(b64, 'base64')));
+    image = new Database(new Uint8Array(bytes));
     const rows = image.exec("SELECT value FROM settings WHERE key IN ('edge_encryption_key', 'encryption_key')");
     for (const row of rows[0]?.values ?? []) out.push(row[0]);
   } catch { /* unreadable image: no candidates from it */ }
@@ -181,18 +207,20 @@ async function resolveEncryptionKey(env, db, copies = []) {
     const key = hexKey(value);
     if (key && !candidates.some((c) => c.key === key)) candidates.push({ source, key });
   };
+  const cold = coldBackend();
   const fromEnv = hexKey(env && env.ENCRYPTION_KEY);
   if (fromEnv) add('env.ENCRYPTION_KEY', fromEnv);
   else {
     const configValue = await getConfig('auth/encryption-key', env);
     add('config', configValue);
     for (const backend of copyBackends()) {
+      if (backend === cold) continue; // the cold backup is not read on the hot path
       try { add(`${backend}:config`, await readFromBackend(backend, 'freellm-config', 'auth/encryption-key')); } catch (err) {
         errors.push({ source: `${backend}:config`, error: String(err?.message || err) });
       }
     }
     for (const copy of copies) {
-      for (const value of imageKeyCandidates(copy.b64, db.raw.constructor)) add(`${copy.backend}:image`, value);
+      for (const value of imageKeyCandidates(copy.bytes, db.raw.constructor)) add(`${copy.backend}:image`, value);
     }
     for (const key of ['edge_encryption_key', 'encryption_key']) {
       try { add(`db:${key}`, db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value); } catch { /* no settings table yet */ }
@@ -203,15 +231,32 @@ async function resolveEncryptionKey(env, db, copies = []) {
   try {
     rows = db.prepare("SELECT encrypted_key AS encrypted, iv, auth_tag FROM api_keys WHERE length(encrypted_key) > 0").all();
   } catch { /* no api_keys table yet */ }
+  const opensCount = (keyHex) => rows.filter((row) => opensSecret(keyHex, row) === true).length;
+
+  // Only when the edge candidates do not open every stored secret (a key
+  // mismatch — e.g. a database restored from Neon alone) does boot spend one
+  // small query on the cold backup's config document. A healthy boot reads
+  // the edge stores and nothing else.
+  let best = candidates.find((candidate) => opensCount(candidate.key) > 0) || null;
+  if (!fromEnv && cold && opensCount(best ? best.key : '') < rows.length) {
+    try {
+      const coldKey = hexKey(await readFromBackend(cold, 'freellm-config', 'auth/encryption-key'));
+      if (coldKey && !candidates.some((c) => c.key === coldKey)) {
+        const candidate = { source: `${cold}:config`, key: coldKey };
+        candidates.push(candidate);
+        if (opensCount(coldKey) > opensCount(best ? best.key : '')) best = candidate;
+      }
+    } catch (err) {
+      errors.push({ source: `${cold}:config`, error: String(err?.message || err) });
+    }
+  }
 
   const report = candidates.map((candidate) => ({
     source: candidate.source,
     fingerprint: keyFingerprint(candidate.key),
-    opens: rows.filter((row) => opensSecret(candidate.key, row) === true).length,
+    opens: opensCount(candidate.key),
   }));
-  let chosen = report.find((r) => r.opens > 0) || null;
-  if (chosen) chosen = candidates.find((c) => c.source === chosen.source);
-  if (!chosen) chosen = candidates[0] || null;
+  let chosen = best || candidates[0] || null;
   let generated = false;
   if (!chosen) {
     chosen = { source: 'generated', key: crypto.randomBytes(32).toString('hex') };
@@ -269,9 +314,10 @@ export async function encryptionLive(env) {
   if (!cold) return out;
   try {
     const snap = await readFromBackend(cold, 'freellm-config', snapshotKey());
-    if (snap && typeof snap.b64 === 'string' && snap.b64.length) {
+    const snapImage = snapshotBytes(snap);
+    if (snapImage) {
       const candidates = [];
-      for (const value of imageKeyCandidates(snap.b64, db.raw.constructor)) {
+      for (const value of imageKeyCandidates(snapImage, db.raw.constructor)) {
         const hex = hexKey(value);
         if (hex) candidates.push({ fingerprint: keyFingerprint(hex), opens: countOpened(hex, db) });
       }
@@ -428,40 +474,46 @@ export async function spreadSnapshot(env) {
   const db = runtime ? runtime.db : bootedDb;
   if (!db) return false;
   const bytes = db.export();
-  const doc = {
-    b64: Buffer.from(bytes).toString('base64'),
-    rev: baseRev,
-    bytes: bytes.length,
-    at: new Date().toISOString(),
-  };
+  const cold = coldBackend();
   let wrote = 0;
   let coldWrote = false;
   for (const backend of copyBackends()) {
     try {
+      const doc = backend === cold ? coldSnapshotDoc(bytes, baseRev) : snapshotDoc(bytes, baseRev);
       await writeToBackend(backend, 'freellm-config', snapshotKey(), doc);
       wrote += 1;
-      if (backend === coldBackend()) coldWrote = true;
+      if (backend === cold) coldWrote = true;
     } catch (err) {
       console.warn(`[legacy] could not spread the snapshot to ${backend}: ${err?.message || err}`);
     }
   }
   if (coldWrote) {
+    try { await writeToBackend(cold, 'freellm-config', COLD_META_KEY, { rev: baseRev, at: new Date().toISOString() }); } catch { /* best effort */ }
     const state = (await getConfig(NEON_SYNC_KEY, env)) || {};
-    await setConfig(NEON_SYNC_KEY, { ...state, rev: baseRev, at: new Date().toISOString() }, env);
+    const now = Date.now();
+    await setConfig(NEON_SYNC_KEY, { ...state, rev: baseRev, lastPushMs: now, at: new Date(now).toISOString() }, env);
   }
   return wrote;
 }
 
-/** Keep the Neon cold backup in step without spending its quota.
+/**
+ * Keep the Neon cold backup in step without spending its quota.
  *
- *  Neon is a COLD backup: boot reads the edge copies and never touches Neon
- *  while they exist (a whole-image read on every cold start is exactly what
- *  exhausts the free tier). This job runs when due:
+ *  Neon is a COLD backup, not part of any request: the hot path is KV (Blob as
+ *  the warm replica) and nothing here runs on it. This job runs when due
+ *  (10 minutes) and costs one tiny query in the steady state:
  *
- *   - PULL: at most hourly, read Neon's snapshot and merge rows that exist only
- *     there (a restored Neon backup lands without overwriting newer local rows);
- *   - PUSH: only when the image changed since the last push, and backed off for
- *     an hour after a failed write (e.g. quota exhausted).
+ *   1. read the backup's meta document (rev only). If its rev differs from the
+ *      rev we last pushed, the backup was replaced outside this deployment (a
+ *      restored Neon backup, a swapped branch, or a backup written by an older
+ *      build) → PULL the image and merge rows that exist only there, by primary
+ *      key, so nothing local is overwritten;
+ *   2. PUSH our image (gzip-compressed) when it changed since the last push, at
+ *      most once an hour, and immediately after a pull; a failed write backs
+ *      off for an hour (quota exhausted, network).
+ *
+ *  Deletions stick: a backup that is byte-for-byte the one we pushed is never
+ *  merged back, so a row deleted locally cannot be resurrected by the backup.
  */
 export async function syncColdBackup(env) {
   const cold = coldBackend();
@@ -470,14 +522,30 @@ export async function syncColdBackup(env) {
   if (!db) return { skipped: 'no-db' };
   const state = { ...((await getConfig(NEON_SYNC_KEY, env)) || {}) };
   const now = Date.now();
+  const backoff = state.lastPushError && now - Number(state.lastPushAttemptMs || 0) < NEON_RETRY_AFTER_ERROR_MS;
   let pulled = 0;
-  if (!state.lastPullMs || now - Number(state.lastPullMs) >= NEON_PULL_EVERY_MS) {
-    state.lastPullMs = now;
+  let pushed = false;
+  let external = false;
+
+  if (!backoff) {
+    state.lastMetaCheckMs = now;
+    try {
+      const meta = await readFromBackend(cold, 'freellm-config', COLD_META_KEY);
+      delete state.lastMetaError;
+      if (meta && Number.isFinite(Number(meta.rev))) external = Number(meta.rev) !== Number(state.rev);
+      else external = true; // no meta (older build): compare against the image once
+    } catch (err) {
+      state.lastMetaError = String(err?.message || err).slice(0, 200);
+    }
+  }
+
+  if (external) {
     try {
       const remote = await readFromBackend(cold, 'freellm-config', snapshotKey());
       delete state.lastPullError;
-      if (remote && typeof remote.b64 === 'string' && remote.b64.length) {
-        const result = mergeImageInto(db.raw, new Uint8Array(Buffer.from(remote.b64, 'base64')), db.raw.constructor);
+      const remoteImage = snapshotBytes(remote);
+      if (remoteImage) {
+        const result = mergeImageInto(db.raw, new Uint8Array(remoteImage), db.raw.constructor);
         if (result.merged && result.added > 0) pulled = result.added;
       }
     } catch (err) {
@@ -491,19 +559,17 @@ export async function syncColdBackup(env) {
     console.log(`[legacy] merged ${pulled} row(s) from the ${cold} backup`);
   }
   if (dirty) await flush(env);
-  let pushed = false;
-  const backoff = state.lastPushError && now - Number(state.lastPushAttemptMs || 0) < NEON_RETRY_AFTER_ERROR_MS;
-  if (!backoff && baseRev > 0 && state.rev !== baseRev) {
+
+  const due = !state.lastPushMs || now - Number(state.lastPushMs) >= NEON_PUSH_EVERY_MS;
+  // A pull means the backup was not the copy we last pushed, so it is rewritten
+  // with our (now merged) image and meta straight away.
+  if (!backoff && (external || due) && baseRev > 0 && (external || state.rev !== baseRev)) {
     state.lastPushAttemptMs = now;
     try {
-      const bytes = db.export();
-      await writeToBackend(cold, 'freellm-config', snapshotKey(), {
-        b64: Buffer.from(bytes).toString('base64'),
-        rev: baseRev,
-        bytes: bytes.length,
-        at: new Date().toISOString(),
-      });
+      await writeToBackend(cold, 'freellm-config', snapshotKey(), coldSnapshotDoc(db.export(), baseRev));
+      await writeToBackend(cold, 'freellm-config', COLD_META_KEY, { rev: baseRev, at: new Date().toISOString() });
       state.rev = baseRev;
+      state.lastPushMs = now;
       delete state.lastPushError;
       pushed = true;
     } catch (err) {
@@ -513,7 +579,8 @@ export async function syncColdBackup(env) {
   state.at = new Date().toISOString();
   await setConfig(NEON_SYNC_KEY, state, env);
   return {
-    pulled, pushed, rev: baseRev,
+    pulled, pushed, rev: baseRev, external,
+    ...(state.lastMetaError ? { metaError: state.lastMetaError } : {}),
     ...(state.lastPullError ? { pullError: state.lastPullError } : {}),
     ...(state.lastPushError ? { pushError: state.lastPushError } : {}),
   };
@@ -539,8 +606,9 @@ async function boot(env) {
   const readSnapshot = async (backend) => {
     try {
       const snap = await readFromBackend(backend, 'freellm-config', snapshotKey());
-      if (snap && typeof snap.b64 === 'string' && snap.b64.length) {
-        copies.push({ backend, rev: Number(snap.rev) || 0, b64: snap.b64, at: snap.at || null });
+      const bytes = snapshotBytes(snap);
+      if (bytes) {
+        copies.push({ backend, rev: Number(snap.rev) || 0, bytes, at: snap.at || null });
       }
     } catch (err) {
       readErrors.push({ backend, error: String(err?.message || err) });
@@ -558,7 +626,7 @@ async function boot(env) {
   if (copies.length === 0 && coldBackend()) await readSnapshot(coldBackend());
   copies.sort((a, b) => b.rev - a.rev);
   const baseCopy = copies[0] || null;
-  let image = baseCopy ? Buffer.from(baseCopy.b64, 'base64') : null;
+  let image = baseCopy ? baseCopy.bytes : null;
   let savedRev = baseCopy ? baseCopy.rev : 0;
 
   const db = await openDb(image ? new Uint8Array(image) : undefined);
@@ -572,7 +640,7 @@ async function boot(env) {
     let added = 0;
     for (const copy of copies.slice(1)) {
       try {
-        const result = mergeImageInto(db.raw, new Uint8Array(Buffer.from(copy.b64, 'base64')), db.raw.constructor);
+        const result = mergeImageInto(db.raw, new Uint8Array(copy.bytes), db.raw.constructor);
         if (result.merged) added += result.added;
       } catch (err) {
         console.warn(`[legacy] merge from ${copy.backend} failed: ${err?.message || err}`);

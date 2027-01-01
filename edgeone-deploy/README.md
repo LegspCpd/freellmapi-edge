@@ -187,21 +187,23 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 
 为什么这样：Neon 免费额度是按"计算时间 + 数据传输"算的，之前每个请求都读一次整库快照、写一次快照，几天就把额度打满并导致 402 → 整站不可用。现在**普通请求一次 Neon 都不碰**（实测 `fake.connections.length === 0` 的用例守着这条）。
 
-`snapshot-sync` 任务（每 10 分钟到期）对 Neon 的用量也是有边界的：
+Neon 只出现在三个地方，**都不在请求路径上**：
 
-- **启动不读 Neon**：只要 KV / Blob 任意一份有镜像，冷启动就只用边缘副本（每次冷启动读一遍整库快照正是把免费额度烧光的原因）；只有两份边缘存储都空（清空后第一次启动）才从 Neon 恢复；
-- **拉取（pull）最多每小时一次**：读 Neon 的镜像，把只存在于 Neon 的行按主键并集合并进来（恢复的 Neon 备份会在下一次任务里落地，且不会覆盖本地更新的行）；
-- **推送（push）只在镜像变化时发生**：rev 没变就不写；写失败（比如 402）后退避 1 小时再试；
-- 进度记在 `freellm-config` 的 `jobs/neon-sync` 文档里（`rev` / `lastPullMs` / `lastPullError` / `lastPushError`），`GET /api/diagnostics/storage` 可以直接看。
+- **冷启动**：只要 KV / Blob 任意一份有镜像，启动就只用边缘副本，一次 Neon 查询都不发（只有两份边缘存储都空，也就是清空后第一次启动，才从 Neon 恢复）；
+- **加密密钥找回**：只有当边缘候选密钥解不开全部已存 key（比如只从 Neon 恢复过数据库）时，才读 Neon 的一条配置文档；正常启动不读；
+- **`snapshot-sync` 任务**（每 10 分钟到期，后台跑在 `waitUntil` 里）：稳态下只读一条几十字节的 meta 文档（`db/snapshot-meta`，只含 rev），确认备份没被动过就什么都不做；只有备份被外部换过（恢复了 Neon 备份、换了分支）才去读整库镜像并做并集合并；推送只在镜像 rev 变了时发生、**最多每小时一次**，并且 **gzip 压缩**后再写（镜像 1.7 MB → 压缩后约 200 KB），写失败（比如 402）退避 1 小时；
+- 进度记在 `freellm-config` 的 `jobs/neon-sync` 文档里（`rev` / `lastMetaCheckMs` / `lastPushMs` / 各种 `*Error`），`GET /api/diagnostics/storage` 可以直接看。
+
+因为"备份还是上次推上去的那份"时不做合并，**本地删除的行不会被冷备复活**；只有备份 rev 和我们上次推的 rev 不一致时才会合并。
 
 ### 恢复与合并（不会互相覆盖）
 
-启动时会把 **KV、Blob、Neon 三份快照都读出来**，取 rev 最新的那份当基底，其余按**主键并集合并**：
+冷启动会把 **KV 和 Blob 两份快照都读出来**（Neon 只在两份都空时参与），取 rev 最新的那份当基底，其余按**主键并集合并**：
 
 - 只在一侧存在的行（比如你恢复到 Neon 的 9 个 key，或之后在仪表盘新加的 key）→ **都保留**；
 - 两侧都有同一主键 → 保留基底那份（不覆盖你后来的修改）；
 - 没有主键的表 → 以基底为准（无法安全去重）；
-- 合并发生后立刻把结果**写回三份**（KV / Blob / Neon 各一份），并 bump rev。
+- 合并发生后立刻把结果**写回三份**（KV / Blob 各一份明文，Neon 一份 gzip），并 bump rev。
 
 实现见 `cloud-functions/lib/snapshot-merge.js`，`test/snapshot-merge.test.mjs` 覆盖了并集、冲突、无主键表、坏镜像四种情况。
 
@@ -209,7 +211,7 @@ Neon（DATABASE_URL）        →  冷备份：只由定时任务写，请求路
 
 上游用一把 AES-256-GCM 密钥（`ENCRYPTION_KEY`，64 位 hex）加密各平台的 API key。这里这把密钥除了存在 `freellm-config` 的 `auth/encryption-key` 文档里，还会写进数据库镜像自己的 `settings` 表（`edge_encryption_key`）：
 
-- 启动时会把**每个后端（KV / Blob / Neon）的配置文档**和**每份镜像里的 settings**都当成候选，拿 `api_keys` 的第一行密文逐个试解，能解开的才用，并把配置文档修回这把密钥；
+- 启动时会把**边缘副本（KV / Blob）的配置文档**和**每份镜像里的 settings**都当成候选，拿已存的 `api_keys` 密文逐个试解，能解开的才用，并把配置文档修回这把密钥；只有这些候选都解不开全部 key 时，才会额外读一条 Neon 的配置文档当候选；
 - 所以热存储换了一份（Neon → KV、换了新的 KV 绑定、只从 Neon 备份恢复）也不会让已存的 provider key 变成 `[decrypt failed]`；
 - 面板环境变量里显式配了 `ENCRYPTION_KEY` 时以它为准（上游语义）。
 
